@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "JARVIS",
+    "slug": "jarvis",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#0a0e13",
+    "ios": { "supportsTablet": false },
+    "android": {},
+    "plugins": [
+      "expo-font",
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Allow JARVIS to take photos for your messages.",
+          "photosPermission": "Allow JARVIS to choose photos for your messages.",
+          "microphonePermission": false
+        }
+      ]
+    ]
+  }
+}
