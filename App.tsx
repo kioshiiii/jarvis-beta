@@ -142,6 +142,8 @@ function Jarvis() {
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [editingChatId, setEditingChatId] = useState<string | null>(null);
+  const [editedChatTitle, setEditedChatTitle] = useState("");
   const [mode, setMode] = useState<Mode>("idle");
   const [voiceOut, setVoiceOut] = useState(true);
   const [speechInput, setSpeechInput] = useState(true);
@@ -182,7 +184,9 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
   if ((!q && sentAttachments.length === 0) || modeRef.current === "thinking") return;
   const next: Msg[] = [...messages, { role: "user", content: q, timestamp: Date.now(), attachments: sentAttachments }];
   const chatId = activeChatId;
-  const title = messages.length === 0 ? getChatTitle(q, sentAttachments) : activeChat?.title;
+  const title = messages.length === 0 && activeChat?.title === "New conversation"
+    ? getChatTitle(q, sentAttachments)
+    : activeChat?.title;
 
   const setAssistant = (content: string) => {
     const timestamp = Date.now();
@@ -297,6 +301,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
 
   function startNewChat() {
     if (mode === "thinking") return;
+    cancelEditingChat();
     if (messages.length === 0 && !input.trim() && attachments.length === 0) {
       setMenuOpen(false);
       return;
@@ -313,6 +318,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
 
   function openChat(chatId: string) {
     if (mode === "thinking") return;
+    cancelEditingChat();
     setChatState((current) => ({ ...current, activeChatId: chatId }));
     setInput("");
     setAttachments([]);
@@ -366,6 +372,30 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
         },
       },
     ]);
+  }
+
+  function startEditingChat(chat: Chat) {
+    setEditingChatId(chat.id);
+    setEditedChatTitle(chat.title);
+  }
+
+  function saveChatTitle(chatId: string) {
+    const title = editedChatTitle.trim();
+    if (!title) {
+      Alert.alert("Title required", "Enter a name for this conversation.");
+      return;
+    }
+    setChatState((current) => ({
+      ...current,
+      chats: current.chats.map((chat) => chat.id === chatId ? { ...chat, title } : chat),
+    }));
+    setEditingChatId(null);
+    setEditedChatTitle("");
+  }
+
+  function cancelEditingChat() {
+    setEditingChatId(null);
+    setEditedChatTitle("");
   }
 
   function deleteChat(chatId: string, title: string) {
@@ -554,6 +584,61 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
             </Text>
           </View>
 
+          <View style={styles.activeChatTitleRow}>
+            {editingChatId === activeChatId ? (
+              <>
+                <TextInput
+                  value={editedChatTitle}
+                  onChangeText={setEditedChatTitle}
+                  onSubmitEditing={() => saveChatTitle(activeChatId)}
+                  autoFocus
+                  selectTextOnFocus
+                  returnKeyType="done"
+                  accessibilityLabel="Edit current conversation title"
+                  style={[styles.activeChatTitle, styles.chatTitleInput]}
+                />
+                <Pressable
+                  onPress={() => saveChatTitle(activeChatId)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Save conversation title"
+                  style={styles.activeChatTitleButton}
+                >
+                  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+                    <Path d="m5 12 4 4L19 6" />
+                  </Svg>
+                </Pressable>
+                <Pressable
+                  onPress={cancelEditingChat}
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel title editing"
+                  style={styles.activeChatTitleButton}
+                >
+                  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={colors.mutedForeground} strokeWidth={1.8} strokeLinecap="round">
+                    <Path d="m6 6 12 12M18 6 6 18" />
+                  </Svg>
+                </Pressable>
+              </>
+            ) : (
+              <>
+                <Text numberOfLines={1} style={styles.activeChatTitle}>
+                  {activeChat?.title ?? "New conversation"}
+                </Text>
+                <Pressable
+                  onPress={() => activeChat && startEditingChat(activeChat)}
+                  disabled={mode === "thinking"}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Edit title: ${activeChat?.title ?? "New conversation"}`}
+                  accessibilityState={{ disabled: mode === "thinking" }}
+                  style={styles.activeChatTitleButton}
+                >
+                  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+                    <Path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" />
+                  </Svg>
+                </Pressable>
+              </>
+            )}
+          </View>
+
           <Modal
             visible={menuOpen}
             transparent
@@ -612,39 +697,79 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                 </Pressable>
                 <Text style={[styles.mono, styles.chatSectionTitle]}>CHATS</Text>
                 <ScrollView style={styles.chatList} contentContainerStyle={styles.chatListContent}>
-                  {chats.map((chat) => (
+                  {chats.filter((chat) => chat.messages.length > 0).map((chat) => (
                     <View key={chat.id} style={[
                       styles.chatItem,
                       chat.id === activeChatId && styles.chatItemActive,
                       mode === "thinking" && styles.menuItemDisabled,
                     ]}>
+                      {editingChatId === chat.id ? (
+                        <TextInput
+                          value={editedChatTitle}
+                          onChangeText={setEditedChatTitle}
+                          onSubmitEditing={() => saveChatTitle(chat.id)}
+                          autoFocus
+                          selectTextOnFocus
+                          returnKeyType="done"
+                          accessibilityLabel="Edit chat title"
+                          style={[styles.chatItemContent, styles.chatTitleInput]}
+                        />
+                      ) : (
+                        <Pressable
+                          onPress={() => openChat(chat.id)}
+                          disabled={mode === "thinking"}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Open chat ${chat.title}`}
+                          accessibilityState={{ selected: chat.id === activeChatId, disabled: mode === "thinking" }}
+                          style={styles.chatItemContent}
+                        >
+                          <Text numberOfLines={1} style={[styles.chatItemTitle, chat.id === activeChatId && styles.chatItemTitleActive]}>
+                            {chat.title}
+                          </Text>
+                          <Text numberOfLines={1} style={styles.chatItemPreview}>
+                            {chat.messages.length ? chat.messages[0].content || chat.messages[0].attachments?.[0]?.name : "No messages yet"}
+                          </Text>
+                          <Text numberOfLines={1} style={styles.chatItemTimestamp}>
+                            {formatTimestamp(chat.updatedAt || chat.createdAt)}
+                          </Text>
+                        </Pressable>
+                      )}
                       <Pressable
-                        onPress={() => openChat(chat.id)}
+                        onPress={() => editingChatId === chat.id ? saveChatTitle(chat.id) : startEditingChat(chat)}
                         disabled={mode === "thinking"}
                         accessibilityRole="button"
-                        accessibilityLabel={`Open chat ${chat.title}`}
-                        accessibilityState={{ selected: chat.id === activeChatId, disabled: mode === "thinking" }}
-                        style={styles.chatItemContent}
-                      >
-                        <Text numberOfLines={1} style={[styles.chatItemTitle, chat.id === activeChatId && styles.chatItemTitleActive]}>
-                          {chat.title}
-                        </Text>
-                        <Text numberOfLines={1} style={styles.chatItemPreview}>
-                          {chat.messages.length ? chat.messages[0].content || chat.messages[0].attachments?.[0]?.name : "No messages yet"}
-                        </Text>
-                        <Text numberOfLines={1} style={styles.chatItemTimestamp}>
-                          {formatTimestamp(chat.updatedAt || chat.createdAt)}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() => deleteChat(chat.id, chat.title)}
-                        disabled={mode === "thinking"}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Delete chat ${chat.title}`}
+                        accessibilityLabel={editingChatId === chat.id ? "Save chat title" : `Rename chat ${chat.title}`}
                         hitSlop={8}
                         style={styles.deleteChatButton}
                       >
                         <Svg
+                          width={16}
+                          height={16}
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke={editingChatId === chat.id ? colors.primary : colors.mutedForeground}
+                          strokeWidth={1.7}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          {editingChatId === chat.id
+                            ? <Path d="m5 12 4 4L19 6" />
+                            : <Path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" />}
+                        </Svg>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => editingChatId === chat.id ? cancelEditingChat() : deleteChat(chat.id, chat.title)}
+                        disabled={mode === "thinking"}
+                        accessibilityRole="button"
+                        accessibilityLabel={editingChatId === chat.id ? "Cancel editing chat title" : `Delete chat ${chat.title}`}
+                        hitSlop={8}
+                        style={styles.deleteChatButton}
+                      >
+                        {editingChatId === chat.id ? (
+                          <Svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke={colors.mutedForeground} strokeWidth={1.7} strokeLinecap="round">
+                            <Path d="m6 6 12 12M18 6 6 18" />
+                          </Svg>
+                        ) : <Svg
                           width={16}
                           height={16}
                           viewBox="0 0 24 24"
@@ -655,7 +780,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                           strokeLinejoin="round"
                         >
                           <Path d="M3 6h18M8 6V4h8v2m-11 0 1 14h12l1-14M10 11v5m4-5v5" />
-                        </Svg>
+                        </Svg>}
                       </Pressable>
                     </View>
                   ))}
@@ -811,15 +936,13 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                 </View>
               ) : (
                 <View key={i} style={styles.assistant}>
-                  <View style={styles.messageMeta}>
-                    <Text style={[styles.mono, { color: colors.primary, fontSize: 9, letterSpacing: 3 }]}>JARVIS</Text>
-                    <Text style={styles.messageTimestamp}>{formatTimestamp(m.timestamp)}</Text>
-                  </View>
+                  <Text style={[styles.mono, { color: colors.primary, fontSize: 9, letterSpacing: 3 }]}>JARVIS</Text>
                   {m.content ? (
                     <Text style={styles.assistantText}>{m.content}</Text>
                   ) : (
                     <Text style={[styles.mono, { marginTop: 4, textTransform: "none", letterSpacing: 0 }]}>Analyzing_</Text>
                   )}
+                  <Text style={styles.messageTimestamp}>{formatTimestamp(m.timestamp)}</Text>
                 </View>
               )
             )}
@@ -999,6 +1122,9 @@ const styles = StyleSheet.create({
     flexDirection: "row", alignItems: "center", justifyContent: "space-between",
     paddingHorizontal: 20, paddingTop: 12,
   },
+  activeChatTitleRow: { minHeight: 40, flexDirection: "row", alignItems: "center", paddingHorizontal: 20, gap: 8 },
+  activeChatTitle: { flex: 1, fontFamily: fonts.sans, fontSize: 13, color: colors.foreground },
+  activeChatTitleButton: { width: 32, height: 32, alignItems: "center", justifyContent: "center" },
   headerStart: { flexDirection: "row", alignItems: "center", gap: 12 },
   menuButton: {
     width: 38, height: 38, alignItems: "center", justifyContent: "center",
@@ -1027,6 +1153,17 @@ const styles = StyleSheet.create({
   chatItem: { flexDirection: "row", alignItems: "center", paddingLeft: 12, paddingRight: 8, paddingVertical: 4, borderRadius: 7, borderWidth: 1, borderColor: "transparent" },
   chatItemActive: { backgroundColor: "rgba(77,216,236,0.08)", borderColor: "rgba(77,216,236,0.35)" },
   chatItemContent: { flex: 1, paddingVertical: 7 },
+  chatTitleInput: {
+    minHeight: 40,
+    borderWidth: 1,
+    borderColor: colors.primary,
+    borderRadius: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    color: colors.foreground,
+  },
   deleteChatButton: { width: 30, height: 34, alignItems: "center", justifyContent: "center" },
   chatItemTitle: { fontFamily: fonts.sans, fontSize: 13, color: colors.foreground },
   chatItemTitleActive: { color: colors.primary },
@@ -1073,7 +1210,6 @@ const styles = StyleSheet.create({
   sentAttachmentName: { flexShrink: 1, fontFamily: fonts.sans, fontSize: 11, color: colors.foreground },
   assistant: { borderLeftWidth: 1, borderLeftColor: "rgba(77,216,236,0.5)", paddingLeft: 14, marginBottom: 20 },
   assistantText: { fontFamily: fonts.sans, fontSize: 14.5, lineHeight: 22, color: "rgba(230,238,242,0.9)", marginTop: 4 },
-  messageMeta: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginRight: 4 },
   messageTimestamp: { marginTop: 5, fontFamily: fonts.mono, fontSize: 9, letterSpacing: 0.5, color: colors.mutedForeground },
   inputWrap: { paddingHorizontal: 16, paddingBottom: 12, paddingTop: 8 },
   inputBar: { flexDirection: "row", alignItems: "center", borderRadius: 999, padding: 6, gap: 8 },
