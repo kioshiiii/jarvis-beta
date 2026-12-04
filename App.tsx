@@ -124,6 +124,7 @@ function Jarvis() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mode, setMode] = useState<Mode>("idle");
   const [voiceOut, setVoiceOut] = useState(true);
+  const [speechInput, setSpeechInput] = useState(true);
   const scrollRef = useRef<ScrollViewInstance | null>(null);
   const inputRef = useRef<React.ElementRef<typeof TextInput>>(null);
   const finalText = useRef("");
@@ -269,6 +270,52 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
     setMenuOpen(false);
   }
 
+  function clearActiveChat() {
+    if (mode === "thinking" || messages.length === 0) return;
+    Alert.alert("Clear conversation?", "All messages in this conversation will be removed.", [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Clear",
+        style: "destructive",
+        onPress: () => {
+          setChatState((current) => ({
+            ...current,
+            chats: current.chats.map((chat) =>
+              chat.id === activeChatId
+                ? { ...chat, title: "New conversation", messages: [] }
+                : chat
+            ),
+          }));
+          setInput("");
+          setAttachments([]);
+          setAttachmentMenuOpen(false);
+          setMenuOpen(false);
+        },
+      },
+    ]);
+  }
+
+  function clearAllChats() {
+    if (mode === "thinking") return;
+    const hasMessages = chats.some((chat) => chat.messages.length > 0);
+    if (!hasMessages) return;
+    Alert.alert("Clear all conversations?", "Every saved conversation on this device will be deleted.", [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Clear all",
+        style: "destructive",
+        onPress: () => {
+          const chat = createChat();
+          setChatState({ chats: [chat], activeChatId: chat.id });
+          setInput("");
+          setAttachments([]);
+          setAttachmentMenuOpen(false);
+          setSettingsOpen(false);
+        },
+      },
+    ]);
+  }
+
   function deleteChat(chatId: string, title: string) {
     if (mode === "thinking") return;
     Alert.alert("Delete conversation?", `“${title}” will be permanently deleted.`, [
@@ -370,6 +417,13 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
   }
 
   async function toggleListen() {
+    if (!speechInput) {
+      Alert.alert(
+        "Speech input disabled",
+        "Enable speech input in Settings to dictate messages."
+      );
+      return;
+    }
     if (!SpeechRecognition) {
       Alert.alert(
         "Use keyboard dictation",
@@ -488,6 +542,19 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                     <Path d="m9 18 6-6-6-6" />
                   </Svg>
                 </Pressable>
+                <Pressable
+                  onPress={clearActiveChat}
+                  disabled={mode === "thinking" || messages.length === 0}
+                  accessibilityRole="button"
+                  accessibilityLabel="Clear current conversation"
+                  style={[
+                    styles.menuItem,
+                    (mode === "thinking" || messages.length === 0) && styles.menuItemDisabled,
+                  ]}
+                >
+                  <Text style={styles.menuItemIcon}>CLR</Text>
+                  <Text style={styles.menuItemText}>Clear conversation</Text>
+                </Pressable>
                 <Text style={[styles.mono, styles.chatSectionTitle]}>CHATS</Text>
                 <ScrollView style={styles.chatList} contentContainerStyle={styles.chatListContent}>
                   {chats.map((chat) => (
@@ -536,7 +603,13 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                   ))}
                 </ScrollView>
                 <View style={styles.menuFooter}>
-                  <Text style={styles.mono}>{API ? "ONLINE" : "DEMO MODE"}</Text>
+                  <View style={styles.statusRow}>
+                    <View style={styles.statusItem}>
+                      <Pulse color={API ? colors.primary : colors.warn} />
+                      <Text style={styles.statusText}>{API ? "CORE ONLINE" : "DEMO MODE"}</Text>
+                    </View>
+                    <Text style={styles.statusText}>VOICE {voiceOut ? "ON" : "OFF"}</Text>
+                  </View>
                 </View>
               </SafeAreaView>
             </View>
@@ -563,13 +636,12 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                 <Text style={[styles.mono, styles.settingsHeaderTitle]}>SETTINGS</Text>
                 <View style={styles.settingsBackButton} />
               </View>
-              <View style={styles.settingsContent}>
+              <ScrollView style={styles.settingsContent} contentContainerStyle={styles.settingsContentContainer}>
                 <Text style={[styles.mono, styles.settingsSectionTitle]}>PREFERENCES</Text>
                 <View style={styles.settingsRow}>
                   <View style={styles.settingsRowCopy}>
                     <Text style={styles.settingsLabel}>Voice replies</Text>
                     <Text style={styles.settingsDescription}>Speak replies aloud through the voice server</Text>
-                    
                   </View>
                   <Switch
                     value={voiceOut}
@@ -579,6 +651,51 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                     thumbColor={voiceOut ? colors.primary : colors.mutedForeground}
                   />
                 </View>
+                <View style={[styles.settingsRow, { marginTop: 8 }]}>
+                  <View style={styles.settingsRowCopy}>
+                    <Text style={styles.settingsLabel}>Speech input</Text>
+                    <Text style={styles.settingsDescription}>Allow microphone dictation from the composer</Text>
+                  </View>
+                  <Switch
+                    value={speechInput}
+                    onValueChange={setSpeechInput}
+                    accessibilityLabel="Speech input"
+                    trackColor={{ false: colors.border, true: "rgba(77,216,236,0.5)" }}
+                    thumbColor={speechInput ? colors.primary : colors.mutedForeground}
+                  />
+                </View>
+
+                <Text style={[styles.mono, styles.settingsSectionTitle, { marginTop: 28 }]}>SYSTEM</Text>
+                <View style={styles.aboutCard}>
+                  <View style={styles.systemStatusRow}>
+                    <Text style={styles.settingsLabel}>Assistant core</Text>
+                    <View style={styles.statusItem}>
+                      <Pulse color={API ? colors.primary : colors.warn} />
+                      <Text style={[styles.statusText, { color: API ? colors.primary : colors.warn }]}>
+                        {API ? "ONLINE" : "LOCAL DEMO"}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text style={[styles.settingsDescription, { marginTop: 10 }]}>
+                    {API ? "Connected through the configured TTS and chat server." : "Using built-in demonstration responses."}
+                  </Text>
+                </View>
+
+                <Text style={[styles.mono, styles.settingsSectionTitle, { marginTop: 28 }]}>DATA</Text>
+                <Pressable
+                  onPress={clearAllChats}
+                  disabled={mode === "thinking"}
+                  accessibilityRole="button"
+                  accessibilityLabel="Clear all conversations"
+                  style={[styles.dangerRow, mode === "thinking" && styles.menuItemDisabled]}
+                >
+                  <View style={styles.settingsRowCopy}>
+                    <Text style={styles.dangerLabel}>Clear all conversations</Text>
+                    <Text style={styles.settingsDescription}>Remove every saved chat from this session</Text>
+                  </View>
+                  <Text style={styles.dangerAction}>CLEAR</Text>
+                </Pressable>
+
                 <Text style={[styles.mono, styles.settingsSectionTitle, { marginTop: 28 }]}>ABOUT</Text>
                 <View style={styles.aboutCard}>
                   <Text style={styles.settingsLabel}>J.A.R.V.I.S</Text>
@@ -591,7 +708,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                       : "Responses are simulated. Chats and attachments are kept on this device for the current session."}
                   </Text>
                 </View>
-              </View>
+              </ScrollView>
             </SafeAreaView>
           </Modal>
 
@@ -830,6 +947,9 @@ const styles = StyleSheet.create({
   chatItemTitleActive: { color: colors.primary },
   chatItemPreview: { marginTop: 4, fontFamily: fonts.sans, fontSize: 11, color: colors.mutedForeground },
   menuFooter: { marginTop: "auto", paddingVertical: 18, borderTopWidth: 1, borderTopColor: colors.border },
+  statusRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  statusItem: { flexDirection: "row", alignItems: "center", gap: 7 },
+  statusText: { fontFamily: fonts.mono, fontSize: 8, letterSpacing: 1.2, color: colors.mutedForeground },
   settingsPage: { flex: 1, backgroundColor: colors.background },
   settingsHeader: {
     flexDirection: "row", alignItems: "center", justifyContent: "space-between",
@@ -837,7 +957,8 @@ const styles = StyleSheet.create({
   },
   settingsBackButton: { width: 40, height: 40, alignItems: "center", justifyContent: "center" },
   settingsHeaderTitle: { color: colors.foreground, fontSize: 11 },
-  settingsContent: { flex: 1, paddingHorizontal: 20, paddingTop: 28 },
+  settingsContent: { flex: 1 },
+  settingsContentContainer: { paddingHorizontal: 20, paddingTop: 28, paddingBottom: 36 },
   settingsSectionTitle: { marginBottom: 10, fontSize: 9, letterSpacing: 2 },
   settingsRow: {
     minHeight: 72, flexDirection: "row", alignItems: "center", paddingHorizontal: 14, gap: 12,
@@ -847,6 +968,13 @@ const styles = StyleSheet.create({
   settingsLabel: { fontFamily: fonts.sans, fontSize: 14, color: colors.foreground },
   settingsDescription: { marginTop: 4, fontFamily: fonts.sans, fontSize: 11, lineHeight: 16, color: colors.mutedForeground },
   aboutCard: { padding: 14, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, borderRadius: 8 },
+  systemStatusRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 },
+  dangerRow: {
+    minHeight: 72, flexDirection: "row", alignItems: "center", paddingHorizontal: 14, gap: 12,
+    backgroundColor: "rgba(255,107,107,0.05)", borderWidth: 1, borderColor: "rgba(255,107,107,0.28)", borderRadius: 8,
+  },
+  dangerLabel: { fontFamily: fonts.sans, fontSize: 14, color: "#FF8A8A" },
+  dangerAction: { fontFamily: fonts.mono, fontSize: 9, letterSpacing: 1.2, color: "#FF8A8A" },
   card: { backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border },
   userBubble: {
     backgroundColor: colors.secondary, paddingHorizontal: 12, paddingVertical: 10, maxWidth: "85%", gap: 8,
