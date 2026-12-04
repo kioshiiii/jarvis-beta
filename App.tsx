@@ -1,17 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ActivityIndicator, Alert, Image, KeyboardAvoidingView, Platform, Pressable, ScrollView, StatusBar,
+  ActivityIndicator, Alert, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StatusBar, Switch,
   StyleSheet, Text, TextInput, View,
 } from "react-native";
 import type { ScrollViewInstance } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { useFonts } from "expo-font";
+import { requireOptionalNativeModule } from "expo";
 import { ChakraPetch_600SemiBold } from "@expo-google-fonts/chakra-petch";
 import { IBMPlexSans_400Regular } from "@expo-google-fonts/ibm-plex-sans";
 import { IBMPlexMono_400Regular } from "@expo-google-fonts/ibm-plex-mono";
 import Svg, { Circle, Path, Rect } from "react-native-svg";
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
+import { createAudioPlayer } from "expo-audio";
+import { fetch } from "expo/fetch";
 
 import { Background } from "./src/Background";
 import { Core, Mode } from "./src/Core";
@@ -20,6 +23,20 @@ import { colors, fonts } from "./src/theme";
 type Msg = { role: "user" | "assistant"; content: string; attachments?: Attachment[] };
 type Attachment = { id: string; uri: string; name: string; kind: "image" | "file" };
 type AttachmentAction = "camera" | "photos" | "files";
+type Chat = { id: string; title: string; messages: Msg[] };
+type ChatState = { chats: Chat[]; activeChatId: string };
+
+let chatSequence = 0;
+const createChat = (): Chat => ({
+  id: `${Date.now()}-${++chatSequence}`,
+  title: "New conversation",
+  messages: [],
+});
+
+function getChatTitle(message: string, attachments: Attachment[]) {
+  const title = message.trim() || attachments[0]?.name || "New conversation";
+  return title.length > 32 ? `${title.slice(0, 29)}...` : title;
+}
 
 const STATUS: Record<Mode, string> = {
   idle: "Standing by",
@@ -27,6 +44,20 @@ const STATUS: Record<Mode, string> = {
   thinking: "Processing",
   speaking: "Responding",
 };
+
+const API = process.env.EXPO_PUBLIC_TTS_URL; // one server handles /chat and /speak
+
+type SpeechRecognitionModule = {
+  requestPermissionsAsync(): Promise<{ granted: boolean }>;
+  start(options: { lang: string; interimResults: boolean; continuous: boolean }): void;
+  stop(): void;
+  abort(): void;
+  addListener(eventName: "result", listener: (event: { results: { transcript: string }[] }) => void): { remove(): void };
+  addListener(eventName: "end", listener: () => void): { remove(): void };
+  addListener(eventName: "error", listener: (event: { error: string; message?: string }) => void): { remove(): void };
+};
+
+const SpeechRecognition = requireOptionalNativeModule<SpeechRecognitionModule>("ExpoSpeechRecognition");
 
 const MOCK_REPLIES = [
   "Certainly, sir. This is a local mock reply — the interface is fully working, there is simply no AI behind it yet. Wire up a backend whenever you are ready.",
@@ -78,45 +109,195 @@ function AttachmentIcon({ type }: { type: AttachmentAction }) {
 }
 
 function Jarvis() {
-  const [messages, setMessages] = useState<Msg[]>([]);
+  const [chatState, setChatState] = useState<ChatState>(() => {
+    const initialChat = createChat();
+    return { chats: [initialChat], activeChatId: initialChat.id };
+  });
+  const { chats, activeChatId } = chatState;
+  const activeChat = chats.find((chat) => chat.id === activeChatId);
+  const messages = activeChat?.messages ?? [];
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [mode, setMode] = useState<Mode>("idle");
   const [voiceOut, setVoiceOut] = useState(true);
   const scrollRef = useRef<ScrollViewInstance | null>(null);
+  const inputRef = useRef<React.ElementRef<typeof TextInput>>(null);
   const finalText = useRef("");
   const modeRef = useRef<Mode>("idle");
   modeRef.current = mode;
   const voiceRef = useRef<string | undefined>(undefined);
   const clock = useClock();
 
-  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
-  useEffect(() => () => timers.current.forEach(clearTimeout), []);
+  const speechStarting = useRef(false);
+  useEffect(() => {
+    if (!SpeechRecognition) return;
+    const subscriptions = [
+      SpeechRecognition.addListener("result", (event) => {
+        const transcript = event.results[0]?.transcript.trim();
+        if (transcript) setInput(transcript);
+      }),
+      SpeechRecognition.addListener("end", () => {
+        setMode((current) => current === "listening" ? "idle" : current);
+      }),
+      SpeechRecognition.addListener("error", (event) => {
+        setMode("idle");
+        if (event.error !== "aborted") {
+          Alert.alert("Speech recognition error", event.message || "Please try speaking again.");
+        }
+      }),
+    ];
+    return () => {
+      subscriptions.forEach((subscription) => subscription.remove());
+      SpeechRecognition.abort();
+    };
+  }, []);
 
-  const send = useCallback(async (text: string, sentAttachments: Attachment[] = attachments) => {
-    const q = text.trim();
-    if ((!q && sentAttachments.length === 0) || modeRef.current === "thinking") return;
-    const next: Msg[] = [...messages, { role: "user", content: q, attachments: sentAttachments }];
-    setMessages([...next, { role: "assistant", content: "" }]);
+const send = useCallback(async (text: string, sentAttachments: Attachment[] = attachments) => {
+  const q = text.trim();
+  if ((!q && sentAttachments.length === 0) || modeRef.current === "thinking") return;
+  const next: Msg[] = [...messages, { role: "user", content: q, attachments: sentAttachments }];
+  const chatId = activeChatId;
+  const title = messages.length === 0 ? getChatTitle(q, sentAttachments) : activeChat?.title;
+
+  const setAssistant = (content: string) =>
+    setChatState((current) => ({
+      ...current,
+      chats: current.chats.map((chat) =>
+        chat.id === chatId
+          ? { ...chat, title: title ?? chat.title, messages: [...next, { role: "assistant", content }] }
+          : chat
+      ),
+    }));
+
+  setAssistant("");
+  setInput("");
+  setAttachments([]);
+  setAttachmentMenuOpen(false);
+  setMode("thinking");
+
+  let reply = "";
+  if (!API) {
+    // no server configured: canned reply
+    await sleep(900);
+    for (const word of nextReply().split(" ")) {
+      reply += (reply ? " " : "") + word;
+      setAssistant(reply);
+      await sleep(45);
+    }
+  } else {
+    try {
+      const res = await fetch(`${API}/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: next.slice(-20).map((m) => ({
+            role: m.role,
+            content:
+              m.content ||
+              (m.attachments?.length ? `[Attached: ${m.attachments.map((a) => a.name).join(", ")}]` : ""),
+          })),
+        }),
+      });
+      if (!res.ok || !res.body) {
+        reply =
+          res.status === 429
+            ? "Too many requests at once, sir. Give me a moment and try again."
+            : "I couldn't reach my core systems. Please try again.";
+      } else {
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          reply += dec.decode(value, { stream: true });
+          setAssistant(reply);
+        }
+      }
+    } catch {
+      reply = "Connection lost. Please check your network and try again.";
+    }
+    setAssistant(reply);
+  }
+
+  if (voiceOut && API && reply) {
+    setMode("speaking");
+    try {
+      const player = createAudioPlayer({ uri: `${API}/speak?text=${encodeURIComponent(reply)}` });
+      player.addListener("playbackStatusUpdate", (st) => {
+        if (st.didJustFinish) { setMode("idle"); player.remove(); }
+      });
+      player.play();
+      return;
+    } catch {
+      // fall through to idle
+    }
+  } else if (voiceOut && !API) {
+    setMode("speaking"); // visual only without a server
+    await sleep(Math.min(4000, reply.length * 25));
+  }
+  setMode("idle");
+}, [activeChat?.title, activeChatId, attachments, messages, voiceOut]);
+
+  function startNewChat() {
+    if (mode === "thinking") return;
+    if (messages.length === 0 && !input.trim() && attachments.length === 0) {
+      setMenuOpen(false);
+      return;
+    }
+    const chat = createChat();
+    setChatState((current) => ({ chats: [chat, ...current.chats], activeChatId: chat.id }));
     setInput("");
     setAttachments([]);
     setAttachmentMenuOpen(false);
-    setMode("thinking");
-    await sleep(900);
-    const reply = nextReply();
-    let full = "";
-    for (const word of reply.split(" ")) {
-      full += (full ? " " : "") + word;
-      setMessages([...next, { role: "assistant", content: full }]);
-      await sleep(45);
-    }
-    if (voiceOut) {
-      setMode("speaking"); // visual only
-      await sleep(Math.min(4000, reply.length * 25));
-    }
+    if (mode === "listening") SpeechRecognition?.abort();
     setMode("idle");
-  }, [attachments, messages, voiceOut]);
+    setMenuOpen(false);
+  }
+
+  function openChat(chatId: string) {
+    if (mode === "thinking") return;
+    setChatState((current) => ({ ...current, activeChatId: chatId }));
+    setInput("");
+    setAttachments([]);
+    setAttachmentMenuOpen(false);
+    if (mode === "listening") SpeechRecognition?.abort();
+    setMode("idle");
+    setMenuOpen(false);
+  }
+
+  function deleteChat(chatId: string, title: string) {
+    if (mode === "thinking") return;
+    Alert.alert("Delete conversation?", `“${title}” will be permanently deleted.`, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Delete",
+        style: "destructive",
+        onPress: () => {
+          const replacementChat = createChat();
+          setChatState((current) => {
+            const remainingChats = current.chats.filter((chat) => chat.id !== chatId);
+            if (remainingChats.length === 0) {
+              return { chats: [replacementChat], activeChatId: replacementChat.id };
+            }
+            return {
+              chats: remainingChats,
+              activeChatId: current.activeChatId === chatId ? remainingChats[0].id : current.activeChatId,
+            };
+          });
+          if (activeChatId === chatId) {
+            setInput("");
+            setAttachments([]);
+            setAttachmentMenuOpen(false);
+            SpeechRecognition?.abort();
+            setMode("idle");
+          }
+        },
+      },
+    ]);
+  }
 
   async function addAttachment(action: AttachmentAction) {
     setAttachmentMenuOpen(false);
@@ -187,19 +368,43 @@ function Jarvis() {
     }
   }
 
-  // Simulated listening: no microphone, just the UI state.
-  function toggleListen() {
-    if (mode === "listening") {
-      timers.current.forEach(clearTimeout);
-      setMode("idle");
+  async function toggleListen() {
+    if (!SpeechRecognition) {
+      Alert.alert(
+        "Use keyboard dictation",
+        "In Expo Go, tap the microphone on your device keyboard to dictate.",
+        [{ text: "OK", onPress: () => inputRef.current?.focus() }]
+      );
       return;
     }
-    setMode("listening");
-    const phrase = "What's on my schedule today";
-    phrase.split(" ").forEach((_, i) => {
-      timers.current.push(setTimeout(() => setInput(phrase.split(" ").slice(0, i + 1).join(" ")), 500 + i * 300));
-    });
-    timers.current.push(setTimeout(() => { setMode("idle"); void send(phrase); }, 500 + phrase.split(" ").length * 300 + 500));
+    if (mode === "listening") {
+      SpeechRecognition.stop();
+      return;
+    }
+    if (speechStarting.current || mode === "thinking") return;
+    speechStarting.current = true;
+    try {
+      const permission = await SpeechRecognition.requestPermissionsAsync();
+      if (!permission.granted) {
+        Alert.alert("Microphone access needed", "Allow microphone and speech recognition access to dictate a message.");
+        return;
+      }
+      setInput("");
+      setMode("listening");
+      SpeechRecognition.start({
+        lang: "en-US",
+        interimResults: true,
+        continuous: false,
+      });
+    } catch (error) {
+      setMode("idle");
+      Alert.alert(
+        "Could not start speech recognition",
+        error instanceof Error ? error.message : "Please try again."
+      );
+    } finally {
+      speechStarting.current = false;
+    }
   }
 
   const empty = messages.length === 0;
@@ -214,23 +419,165 @@ function Jarvis() {
         <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
           {/* Status bar */}
           <View style={styles.header}>
-            <View style={styles.row}>
-              <Pulse color={mode === "idle" ? colors.primary : colors.warn} />
-              <Text style={styles.mono}>{STATUS[mode].toUpperCase()}</Text>
+            <View style={styles.headerStart}>
+              <Pressable
+                onPress={() => setMenuOpen(true)}
+                accessibilityRole="button"
+                accessibilityLabel="Open menu"
+                style={styles.menuButton}
+              >
+                <Svg width={21} height={21} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.8}>
+                  <Path d="M4 6h16M4 12h16M4 18h16" />
+                </Svg>
+              </Pressable>
+              <View style={styles.row}>
+                <Pulse color={mode === "idle" ? colors.primary : colors.warn} />
+                <Text style={styles.mono}>{STATUS[mode].toUpperCase()}</Text>
+              </View>
             </View>
             <Text style={[styles.mono, { color: colors.foreground }]}>
               {hh}<Text style={{ color: colors.mutedForeground }}>:{ss}</Text>
             </Text>
-            <Pressable
-              onPress={() => setVoiceOut((v) => !v)}
-              accessibilityLabel={voiceOut ? "Mute voice replies" : "Unmute voice replies"}
-              style={[styles.voiceBtn, { borderColor: voiceOut ? "rgba(77,216,236,0.5)" : colors.border }]}
-            >
-              <Text style={[styles.mono, { color: voiceOut ? colors.primary : colors.mutedForeground }]}>
-                VOICE {voiceOut ? "ON" : "OFF"}
-              </Text>
-            </Pressable>
           </View>
+
+          <Modal
+            visible={menuOpen}
+            transparent
+            animationType="fade"
+            onRequestClose={() => setMenuOpen(false)}
+          >
+            <View style={styles.menuOverlay}>
+              <Pressable
+                style={StyleSheet.absoluteFill}
+                onPress={() => setMenuOpen(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Close menu"
+              />
+              <SafeAreaView style={styles.menuDrawer}>
+                <View style={styles.menuHeading}>
+                  <Text style={[styles.title, styles.menuTitle]}>J.A.R.V.I.S</Text>
+                  <Text style={[styles.mono, styles.menuSubtitle]}>PERSONAL ASSISTANT</Text>
+                </View>
+                <Pressable
+                  onPress={startNewChat}
+                  disabled={mode === "thinking"}
+                  accessibilityRole="button"
+                  accessibilityLabel="Start a new conversation"
+                  style={[styles.menuItem, mode === "thinking" && styles.menuItemDisabled]}
+                >
+                  <Text style={styles.menuItemIcon}>+</Text>
+                  <Text style={styles.menuItemText}>New conversation</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    setMenuOpen(false);
+                    setSettingsOpen(true);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Open settings"
+                  style={styles.menuItem}
+                >
+                  <Text style={styles.menuItemIcon}>SET</Text>
+                  <Text style={styles.menuItemText}>Settings</Text>
+                  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={colors.mutedForeground} strokeWidth={1.8}>
+                    <Path d="m9 18 6-6-6-6" />
+                  </Svg>
+                </Pressable>
+                <Text style={[styles.mono, styles.chatSectionTitle]}>CHATS</Text>
+                <ScrollView style={styles.chatList} contentContainerStyle={styles.chatListContent}>
+                  {chats.map((chat) => (
+                    <View key={chat.id} style={[
+                      styles.chatItem,
+                      chat.id === activeChatId && styles.chatItemActive,
+                      mode === "thinking" && styles.menuItemDisabled,
+                    ]}>
+                      <Pressable
+                        onPress={() => openChat(chat.id)}
+                        disabled={mode === "thinking"}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Open chat ${chat.title}`}
+                        accessibilityState={{ selected: chat.id === activeChatId, disabled: mode === "thinking" }}
+                        style={styles.chatItemContent}
+                      >
+                        <Text numberOfLines={1} style={[styles.chatItemTitle, chat.id === activeChatId && styles.chatItemTitleActive]}>
+                          {chat.title}
+                        </Text>
+                        <Text numberOfLines={1} style={styles.chatItemPreview}>
+                          {chat.messages.length ? chat.messages[0].content || chat.messages[0].attachments?.[0]?.name : "No messages yet"}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => deleteChat(chat.id, chat.title)}
+                        disabled={mode === "thinking"}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Delete chat ${chat.title}`}
+                        hitSlop={8}
+                        style={styles.deleteChatButton}
+                      >
+                        <Text style={styles.deleteChatText}>×</Text>
+                      </Pressable>
+                    </View>
+                  ))}
+                </ScrollView>
+                <View style={styles.menuFooter}>
+                  <Text style={styles.mono}>{API ? "ONLINE" : "DEMO MODE"}</Text>
+                </View>
+              </SafeAreaView>
+            </View>
+          </Modal>
+
+          <Modal
+            visible={settingsOpen}
+            transparent
+            animationType="fade"
+            onRequestClose={() => setSettingsOpen(false)}
+          >
+            <SafeAreaView style={styles.settingsPage}>
+              <View style={styles.settingsHeader}>
+                <Pressable
+                  onPress={() => setSettingsOpen(false)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Close settings"
+                  style={styles.settingsBackButton}
+                >
+                  <Svg width={22} height={22} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.8}>
+                    <Path d="m15 18-6-6 6-6" />
+                  </Svg>
+                </Pressable>
+                <Text style={[styles.mono, styles.settingsHeaderTitle]}>SETTINGS</Text>
+                <View style={styles.settingsBackButton} />
+              </View>
+              <View style={styles.settingsContent}>
+                <Text style={[styles.mono, styles.settingsSectionTitle]}>PREFERENCES</Text>
+                <View style={styles.settingsRow}>
+                  <View style={styles.settingsRowCopy}>
+                    <Text style={styles.settingsLabel}>Voice replies</Text>
+                    <Text style={styles.settingsDescription}>Speak replies aloud through the voice server</Text>
+                    
+                  </View>
+                  <Switch
+                    value={voiceOut}
+                    onValueChange={setVoiceOut}
+                    accessibilityLabel="Voice replies"
+                    trackColor={{ false: colors.border, true: "rgba(77,216,236,0.5)" }}
+                    thumbColor={voiceOut ? colors.primary : colors.mutedForeground}
+                  />
+                </View>
+                <Text style={[styles.mono, styles.settingsSectionTitle, { marginTop: 28 }]}>ABOUT</Text>
+                <View style={styles.aboutCard}>
+                  <Text style={styles.settingsLabel}>J.A.R.V.I.S</Text>
+                  <Text style={styles.settingsDescription}>
+                    Version 1.0.0 - {API ? "Online" : "Local demo"}
+                  </Text>
+                  <Text style={[styles.settingsDescription, { marginTop: 12 }]}>
+                    {API
+                      ? "Responses are provided by the configured server. Chats and attachments are kept on this device for the current session."
+                      : "Responses are simulated. Chats and attachments are kept on this device for the current session."}
+                  </Text>
+                </View>
+              </View>
+            </SafeAreaView>
+          </Modal>
 
           {/* Core */}
           <View style={{ alignItems: "center", paddingTop: empty ? 56 : 16 }}>
@@ -353,6 +700,7 @@ function Jarvis() {
                 </Svg>
               </Pressable>
               <TextInput
+                ref={inputRef}
                 value={input}
                 onChangeText={setInput}
                 onSubmitEditing={() => send(input)}
@@ -362,7 +710,7 @@ function Jarvis() {
                 accessibilityLabel="Message Jarvis"
                 style={styles.input}
               />
-              {input.trim() || attachments.length > 0 ? (
+              {((input.trim() || attachments.length > 0) && mode !== "listening") ? (
                 <Pressable
                   onPress={() => send(input)}
                   disabled={mode === "thinking"}
@@ -381,7 +729,9 @@ function Jarvis() {
                 <Pressable
                   onPress={toggleListen}
                   disabled={mode === "thinking"}
+                  accessibilityRole="button"
                   accessibilityLabel={mode === "listening" ? "Stop listening" : "Speak to Jarvis"}
+                  accessibilityState={{ selected: mode === "listening", disabled: mode === "thinking" }}
                   style={[
                     styles.circleBtn,
                     {
@@ -394,8 +744,14 @@ function Jarvis() {
                 >
                   <Svg width={20} height={20} viewBox="0 0 24 24" fill="none"
                        stroke={mode === "listening" ? colors.warn : colors.primary} strokeWidth={1.8}>
-                    <Rect x="9" y="3" width="6" height="12" rx="3" />
-                    <Path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
+                    {mode === "listening" ? (
+                      <Rect x="7" y="7" width="10" height="10" rx="1" fill={colors.warn} />
+                    ) : (
+                      <>
+                        <Rect x="9" y="3" width="6" height="12" rx="3" />
+                        <Path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
+                      </>
+                    )}
                   </Svg>
                 </Pressable>
               )}
@@ -425,9 +781,57 @@ const styles = StyleSheet.create({
     flexDirection: "row", alignItems: "center", justifyContent: "space-between",
     paddingHorizontal: 20, paddingTop: 12,
   },
+  headerStart: { flexDirection: "row", alignItems: "center", gap: 12 },
+  menuButton: {
+    width: 38, height: 38, alignItems: "center", justifyContent: "center",
+    borderWidth: 1, borderColor: colors.border, borderRadius: 19,
+  },
   mono: { fontFamily: fonts.mono, fontSize: 10, letterSpacing: 2.5, color: colors.mutedForeground },
-  voiceBtn: { borderWidth: 1, borderRadius: 2, paddingHorizontal: 8, paddingVertical: 4 },
   title: { fontFamily: fonts.display, fontSize: 34, letterSpacing: 12, color: colors.foreground },
+  menuOverlay: { flex: 1, flexDirection: "row", backgroundColor: "rgba(0,0,0,0.42)" },
+  menuDrawer: {
+    width: 300, maxWidth: "82%", backgroundColor: "rgba(10,14,19,0.98)",
+    borderRightWidth: 1, borderRightColor: colors.border, paddingHorizontal: 20,
+  },
+  menuHeading: { paddingTop: 28, paddingBottom: 22, borderBottomWidth: 1, borderBottomColor: colors.border },
+  menuTitle: { fontSize: 22, letterSpacing: 5 },
+  menuSubtitle: { marginTop: 8, letterSpacing: 1.5 },
+  menuItem: {
+    minHeight: 52, flexDirection: "row", alignItems: "center", gap: 12, marginTop: 10,
+    paddingHorizontal: 12, borderWidth: 1, borderColor: colors.border, borderRadius: 8,
+  },
+  menuItemDisabled: { opacity: 0.45 },
+  menuItemIcon: { width: 24, textAlign: "center", color: colors.primary, fontFamily: fonts.mono, fontSize: 9, letterSpacing: 0.5 },
+  menuItemText: { flex: 1, fontFamily: fonts.sans, fontSize: 14, color: colors.foreground },
+  chatSectionTitle: { marginTop: 24, marginBottom: 10, fontSize: 9, letterSpacing: 2 },
+  chatList: { flex: 1, marginHorizontal: -8 },
+  chatListContent: { paddingHorizontal: 8, paddingBottom: 12, gap: 6 },
+  chatItem: { flexDirection: "row", alignItems: "center", paddingLeft: 12, paddingRight: 8, paddingVertical: 4, borderRadius: 7, borderWidth: 1, borderColor: "transparent" },
+  chatItemActive: { backgroundColor: "rgba(77,216,236,0.08)", borderColor: "rgba(77,216,236,0.35)" },
+  chatItemContent: { flex: 1, paddingVertical: 7 },
+  deleteChatButton: { width: 30, height: 34, alignItems: "center", justifyContent: "center" },
+  deleteChatText: { color: colors.mutedForeground, fontFamily: fonts.sans, fontSize: 22, lineHeight: 24 },
+  chatItemTitle: { fontFamily: fonts.sans, fontSize: 13, color: colors.foreground },
+  chatItemTitleActive: { color: colors.primary },
+  chatItemPreview: { marginTop: 4, fontFamily: fonts.sans, fontSize: 11, color: colors.mutedForeground },
+  menuFooter: { marginTop: "auto", paddingVertical: 18, borderTopWidth: 1, borderTopColor: colors.border },
+  settingsPage: { flex: 1, backgroundColor: colors.background },
+  settingsHeader: {
+    flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+    paddingHorizontal: 20, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  settingsBackButton: { width: 40, height: 40, alignItems: "center", justifyContent: "center" },
+  settingsHeaderTitle: { color: colors.foreground, fontSize: 11 },
+  settingsContent: { flex: 1, paddingHorizontal: 20, paddingTop: 28 },
+  settingsSectionTitle: { marginBottom: 10, fontSize: 9, letterSpacing: 2 },
+  settingsRow: {
+    minHeight: 72, flexDirection: "row", alignItems: "center", paddingHorizontal: 14, gap: 12,
+    backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, borderRadius: 8,
+  },
+  settingsRowCopy: { flex: 1, paddingVertical: 12 },
+  settingsLabel: { fontFamily: fonts.sans, fontSize: 14, color: colors.foreground },
+  settingsDescription: { marginTop: 4, fontFamily: fonts.sans, fontSize: 11, lineHeight: 16, color: colors.mutedForeground },
+  aboutCard: { padding: 14, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, borderRadius: 8 },
   card: { backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border },
   userBubble: {
     backgroundColor: colors.secondary, paddingHorizontal: 12, paddingVertical: 10, maxWidth: "85%", gap: 8,

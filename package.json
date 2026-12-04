@@ -5,16 +5,19 @@
   "scripts": {
     "start": "expo start",
     "android": "expo start --android",
-    "ios": "expo start --ios"
+    "ios": "expo start --ios",
+    "server": "node --env-file=server/.env server/server.js"
   },
   "dependencies": {
     "@expo-google-fonts/chakra-petch": "0.4.1",
     "@expo-google-fonts/ibm-plex-mono": "0.4.2",
     "@expo-google-fonts/ibm-plex-sans": "0.4.1",
     "expo": "~58.0.26",
+    "expo-audio": "~58.0.12",
     "expo-document-picker": "~58.0.5",
     "expo-font": "~58.0.12",
     "expo-image-picker": "~58.0.10",
+    "expo-speech-recognition": "^58.1.2",
     "react": "19.3.0",
     "react-native": "0.88.1",
     "react-native-safe-area-context": "~5.11.1",

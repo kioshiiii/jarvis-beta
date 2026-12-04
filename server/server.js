@@ -1,0 +1,101 @@
+import http from "node:http";
+
+const EL_KEY = process.env.ELEVENLABS_API_KEY;
+const VOICE = process.env.ELEVENLABS_VOICE_ID;
+const EL_MODEL = process.env.ELEVENLABS_MODEL || "eleven_flash_v2_5";
+const GROQ_KEY = process.env.GROQ_API_KEY;
+const GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+
+if (!EL_KEY || !VOICE || !GROQ_KEY) {
+  console.error("Set ELEVENLABS_API_KEY, ELEVENLABS_VOICE_ID and GROQ_API_KEY in server/.env");
+  process.exit(1);
+}
+
+const SYSTEM = `You are J.A.R.V.I.S, a refined British AI butler-assistant.
+Address the user as "sir" occasionally, not in every sentence. Stay calm, understated and
+precise, with the occasional dry remark. Keep answers concise (a few sentences) because
+they are spoken aloud. Use plain text only: no markdown, lists or emojis.`;
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    req.on("data", (c) => (data += c));
+    req.on("end", () => resolve(data));
+    req.on("error", reject);
+  });
+}
+
+async function speak(url, res) {
+  const text = url.searchParams.get("text")?.slice(0, 1000);
+  if (!text) return res.writeHead(400).end();
+  const r = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${VOICE}`, {
+    method: "POST",
+    headers: { "xi-api-key": EL_KEY, "Content-Type": "application/json", Accept: "audio/mpeg" },
+    body: JSON.stringify({ text, model_id: EL_MODEL }),
+  });
+  if (!r.ok) return res.writeHead(502).end(await r.text());
+  res.writeHead(200, { "Content-Type": "audio/mpeg" });
+  res.end(Buffer.from(await r.arrayBuffer()));
+}
+
+async function chat(req, res) {
+  let body;
+  try {
+    body = JSON.parse(await readBody(req));
+  } catch {
+    return res.writeHead(400).end("Bad JSON");
+  }
+  const messages = (body.messages || []).slice(-20).map((m) => ({
+    role: m.role === "assistant" ? "assistant" : "user",
+    content: String(m.content ?? "").slice(0, 4000),
+  }));
+
+  const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${GROQ_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: GROQ_MODEL,
+      stream: true,
+      max_tokens: 1500,
+      reasoning_effort: "low",
+      messages: [{ role: "system", content: SYSTEM }, ...messages],
+    }),
+  });
+  if (!r.ok || !r.body) return res.writeHead(r.status || 502).end(await r.text());
+
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const lines = buf.split("\n");
+    buf = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const d = line.slice(5).trim();
+      if (d === "[DONE]") continue;
+      try {
+        const t = JSON.parse(d).choices?.[0]?.delta?.content;
+        if (t) res.write(t);
+      } catch {}
+    }
+  }
+  res.end();
+}
+
+http
+  .createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    try {
+      if (url.pathname === "/speak") return await speak(url, res);
+      if (url.pathname === "/chat" && req.method === "POST") return await chat(req, res);
+      res.writeHead(404).end();
+    } catch (e) {
+      if (!res.headersSent) res.writeHead(500);
+      res.end(String(e));
+    }
+  })
+  .listen(3001, "0.0.0.0", () => console.log("JARVIS proxy on :3001 (/speak, /chat)"));
