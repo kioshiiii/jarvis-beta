@@ -1,10 +1,14 @@
 import http from "node:http";
+import { PDFParse } from "pdf-parse";
+import mammoth from "mammoth";
+import * as xlsx from "xlsx";
 
 const EL_KEY = process.env.ELEVENLABS_API_KEY;
 const VOICE = process.env.ELEVENLABS_VOICE_ID;
 const EL_MODEL = process.env.ELEVENLABS_MODEL || "eleven_flash_v2_5";
 const GROQ_KEY = process.env.GROQ_API_KEY;
 const GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || "meta-llama/llama-4-scout-17b-16e-instruct";
 
 if (!EL_KEY || !VOICE || !GROQ_KEY) {
   console.error("Set ELEVENLABS_API_KEY, ELEVENLABS_VOICE_ID and GROQ_API_KEY in server/.env");
@@ -19,7 +23,16 @@ they are spoken aloud. Use plain text only: no markdown, lists or emojis.`;
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let data = "";
-    req.on("data", (c) => (data += c));
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > 25 * 1024 * 1024) {
+        reject(new Error("Request too large"));
+        req.destroy();
+        return;
+      }
+      data += c;
+    });
     req.on("end", () => resolve(data));
     req.on("error", reject);
   });
@@ -42,22 +55,97 @@ async function chat(req, res) {
   let body;
   try {
     body = JSON.parse(await readBody(req));
-  } catch {
-    return res.writeHead(400).end("Bad JSON");
+  } catch (error) {
+    return res.writeHead(400).end(error instanceof Error ? error.message : "Bad JSON");
   }
-  const messages = (body.messages || []).slice(-20).map((m) => ({
-    role: m.role === "assistant" ? "assistant" : "user",
-    content: String(m.content ?? "").slice(0, 4000),
-  }));
+
+  let hasImage = false;
+  const messages = [];
+  for (const m of (body.messages || []).slice(-20)) {
+    const role = m.role === "assistant" ? "assistant" : "user";
+    const text = String(m.content ?? "").slice(0, 4000);
+    const attachments = Array.isArray(m.attachments) ? m.attachments : [];
+
+    if (role === "assistant" || attachments.length === 0) {
+      messages.push({ role, content: text });
+      continue;
+    }
+
+    const content = [{ type: "text", text: text || "Analyze the attached file(s)." }];
+    for (const attachment of attachments) {
+      const name = String(attachment.name || "attachment");
+      const mimeType = String(attachment.mimeType || "");
+      const data = String(attachment.data || "");
+
+      if (data && mimeType.startsWith("image/")) {
+        hasImage = true;
+        content.push({
+          type: "image_url",
+          image_url: { url: `data:${mimeType};base64,${data}` },
+        });
+        continue;
+      }
+
+      if (!data) {
+        content.push({ type: "text", text: `Attached file: ${name} (file contents unavailable)` });
+        continue;
+      }
+
+      try {
+        const buffer = Buffer.from(data, "base64");
+        const extension = name.toLower(),
+          extractedName = name.toLowerCase();
+        let extracted = "";
+
+        if (mimeType === "application/pdf" || extension.endsWith(".pdf")) {
+          const parser = new PDFParse({ data: new Uint8Array(buffer) });
+          try {
+            const parsed = await parser.getText();
+            extracted = parsed.text;
+          } finally {
+            await parser.destroy();
+          }
+        } else if (extension.endsWith(".docx")) {
+          const parsed = await mammoth.extractRawText({ buffer });
+          extracted = parsed.value;
+        } else if (/\.(xlsx|xls|csv)$/i.test(extractedName)) {
+          const workbook = xlsx.read(buffer, { type: "buffer" });
+          extracted = workbook.SheetNames
+            .map((sheetName) => `Sheet: ${sheetName}\n${xlsx.utils.sheet_to_csv(workbook.Sheets[sheetName])}`)
+            .join("\n\n");
+        } else if (
+          mimeType.startsWith("text/") ||
+          /\.(txt|md|markdown|json|js|ts|tsx|jsx|html|css|csv|xml|yaml|yml|log|sql)$/i.test(extractedName)
+        ) {
+          extracted = buffer.toString("utf8");
+        } else {
+          extracted = "This file format is attached, but no text extractor is available for it.";
+        }
+
+        if (extracted) {
+          content.push({
+            type: "text",
+            text: `File: ${name}\n${extracted.slice(0, 12000)}`,
+          });
+        }
+      } catch (error) {
+        content.push({
+          type: "text",
+          text: `File: ${name}\nCould not read this file: ${error instanceof Error ? error.message : "Unknown error"}`,
+        });
+      }
+    }
+    messages.push({ role, content });
+  }
 
   const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${GROQ_KEY}`, "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: GROQ_MODEL,
+      model: hasImage ? GROQ_VISION_MODEL : GROQ_MODEL,
       stream: true,
       max_tokens: 1500,
-      reasoning_effort: "low",
+      ...(!hasImage ? { reasoning_effort: "low" } : {}),
       messages: [{ role: "system", content: SYSTEM }, ...messages],
     }),
   });

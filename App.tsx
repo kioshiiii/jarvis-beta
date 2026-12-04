@@ -14,6 +14,7 @@ import Svg, { Circle, Path, Rect } from "react-native-svg";
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
 import { createAudioPlayer } from "expo-audio";
+import * as FileSystem from "expo-file-system/legacy";
 import { fetch } from "expo/fetch";
 
 import { Background } from "./src/Background";
@@ -21,7 +22,7 @@ import { Core, Mode } from "./src/Core";
 import { colors, fonts } from "./src/theme";
 
 type Msg = { role: "user" | "assistant"; content: string; attachments?: Attachment[] };
-type Attachment = { id: string; uri: string; name: string; kind: "image" | "file" };
+type Attachment = { id: string; uri: string; name: string; kind: "image" | "file"; mimeType?: string };
 type AttachmentAction = "camera" | "photos" | "files";
 type Chat = { id: string; title: string; messages: Msg[] };
 type ChatState = { chats: Chat[]; activeChatId: string };
@@ -191,6 +192,23 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
     }
   } else {
     try {
+      const attachmentPayload = await Promise.all(sentAttachments.map(async (attachment) => {
+        const info = await FileSystem.getInfoAsync(attachment.uri);
+        if (!info.exists || ("size" in info && typeof info.size === "number" && info.size > 12 * 1024 * 1024)) {
+          throw new Error(`${attachment.name} is too large. Maximum size is 12 MB.`);
+        }
+        const data = await FileSystem.readAsStringAsync(attachment.uri, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+        const mimeType = attachment.mimeType || (
+          /\.png$/i.test(attachment.name) ? "image/png"
+            : /\.gif$/i.test(attachment.name) ? "image/gif"
+              : /\.webp$/i.test(attachment.name) ? "image/webp"
+                : /\.pdf$/i.test(attachment.name) ? "application/pdf"
+                  : "application/octet-stream"
+        );
+        return { id: attachment.id, name: attachment.name, mimeType, data };
+      }));
       const res = await fetch(`${API}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -200,6 +218,12 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
             content:
               m.content ||
               (m.attachments?.length ? `[Attached: ${m.attachments.map((a) => a.name).join(", ")}]` : ""),
+            attachments: m.role === "user" && m.attachments?.length
+              ? m.attachments.map((a) => attachmentPayload.find((item) => item.id === a.id) || {
+                  name: a.name,
+                  mimeType: a.mimeType,
+                })
+              : undefined,
           })),
         }),
       });
@@ -218,8 +242,10 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
           setAssistant(reply);
         }
       }
-    } catch {
-      reply = "Connection lost. Please check your network and try again.";
+    } catch (error) {
+      reply = error instanceof Error
+        ? error.message
+        : "Connection lost. Please check your network and try again.";
     }
     setAssistant(reply);
   }
@@ -365,6 +391,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
               uri: asset.uri,
               name: asset.fileName ?? "Camera photo",
               kind: "image" as const,
+              mimeType: asset.mimeType ?? "image/jpeg",
             })),
           ]);
         }
@@ -390,6 +417,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
               uri: asset.uri,
               name: asset.fileName ?? "Photo",
               kind: "image" as const,
+              mimeType: asset.mimeType ?? "image/jpeg",
             })),
           ]);
         }
@@ -405,6 +433,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
             uri: asset.uri,
             name: asset.name,
             kind: "file" as const,
+            mimeType: asset.mimeType ?? undefined,
           })),
         ]);
       }
