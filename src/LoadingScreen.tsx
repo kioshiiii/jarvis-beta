@@ -1,6 +1,7 @@
 // src/LoadingScreen.tsx
 import React, { useEffect, useRef, useState } from "react";
 import { Animated, Easing, StatusBar, StyleSheet, Text, View } from "react-native";
+import { useAudioPlayer } from "expo-audio";
 import { Background } from "./Background";
 import { Core } from "./Core";
 import { colors, fonts } from "./theme";
@@ -14,10 +15,16 @@ const BOOT_LINES = [
 ];
 
 export function LoadingScreen({ onDone, minDuration = 3000 }: { onDone: () => void; minDuration?: number }) {
+  const audioPlayer = useAudioPlayer(require("../assets/loading.mp3"));
   const progress = useRef(new Animated.Value(0)).current;
   const fade = useRef(new Animated.Value(1)).current;
   const [pct, setPct] = useState(0);
   const [lineCount, setLineCount] = useState(1);
+
+  useEffect(() => {
+    audioPlayer.play();
+    return () => audioPlayer.pause();
+  }, [audioPlayer]);
 
   useEffect(() => {
     const sub = progress.addListener(({ value }) => setPct(Math.round(value * 100)));

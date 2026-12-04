@@ -584,61 +584,6 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
             </Text>
           </View>
 
-          <View style={styles.activeChatTitleRow}>
-            {editingChatId === activeChatId ? (
-              <>
-                <TextInput
-                  value={editedChatTitle}
-                  onChangeText={setEditedChatTitle}
-                  onSubmitEditing={() => saveChatTitle(activeChatId)}
-                  autoFocus
-                  selectTextOnFocus
-                  returnKeyType="done"
-                  accessibilityLabel="Edit current conversation title"
-                  style={[styles.activeChatTitle, styles.chatTitleInput]}
-                />
-                <Pressable
-                  onPress={() => saveChatTitle(activeChatId)}
-                  accessibilityRole="button"
-                  accessibilityLabel="Save conversation title"
-                  style={styles.activeChatTitleButton}
-                >
-                  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-                    <Path d="m5 12 4 4L19 6" />
-                  </Svg>
-                </Pressable>
-                <Pressable
-                  onPress={cancelEditingChat}
-                  accessibilityRole="button"
-                  accessibilityLabel="Cancel title editing"
-                  style={styles.activeChatTitleButton}
-                >
-                  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={colors.mutedForeground} strokeWidth={1.8} strokeLinecap="round">
-                    <Path d="m6 6 12 12M18 6 6 18" />
-                  </Svg>
-                </Pressable>
-              </>
-            ) : (
-              <>
-                <Text numberOfLines={1} style={styles.activeChatTitle}>
-                  {activeChat?.title ?? "New conversation"}
-                </Text>
-                <Pressable
-                  onPress={() => activeChat && startEditingChat(activeChat)}
-                  disabled={mode === "thinking"}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Edit title: ${activeChat?.title ?? "New conversation"}`}
-                  accessibilityState={{ disabled: mode === "thinking" }}
-                  style={styles.activeChatTitleButton}
-                >
-                  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
-                    <Path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" />
-                  </Svg>
-                </Pressable>
-              </>
-            )}
-          </View>
-
           <Modal
             visible={menuOpen}
             transparent
@@ -1122,9 +1067,6 @@ const styles = StyleSheet.create({
     flexDirection: "row", alignItems: "center", justifyContent: "space-between",
     paddingHorizontal: 20, paddingTop: 12,
   },
-  activeChatTitleRow: { minHeight: 40, flexDirection: "row", alignItems: "center", paddingHorizontal: 20, gap: 8 },
-  activeChatTitle: { flex: 1, fontFamily: fonts.sans, fontSize: 13, color: colors.foreground },
-  activeChatTitleButton: { width: 32, height: 32, alignItems: "center", justifyContent: "center" },
   headerStart: { flexDirection: "row", alignItems: "center", gap: 12 },
   menuButton: {
     width: 38, height: 38, alignItems: "center", justifyContent: "center",
