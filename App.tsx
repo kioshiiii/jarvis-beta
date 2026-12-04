@@ -4,7 +4,7 @@ import {
   StyleSheet, Text, TextInput, View,
 } from "react-native";
 import type { ScrollViewInstance } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useFonts } from "expo-font";
 import { requireOptionalNativeModule } from "expo";
 import { ChakraPetch_600SemiBold } from "@expo-google-fonts/chakra-petch";
@@ -109,6 +109,7 @@ function AttachmentIcon({ type }: { type: AttachmentAction }) {
 }
 
 function Jarvis() {
+  const insets = useSafeAreaInsets();
   const [chatState, setChatState] = useState<ChatState>(() => {
     const initialChat = createChat();
     return { chats: [initialChat], activeChatId: initialChat.id };
@@ -415,8 +416,12 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
     <View style={styles.root}>
       <StatusBar barStyle="light-content" />
       <Background />
-      <SafeAreaView style={{ flex: 1 }}>
-        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        keyboardVerticalOffset={Platform.OS === "android" ? 0 : insets.top}
+      >
+        <SafeAreaView style={{ flex: 1 }}>
           {/* Status bar */}
           <View style={styles.header}>
             <View style={styles.headerStart}>
@@ -514,7 +519,18 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                         hitSlop={8}
                         style={styles.deleteChatButton}
                       >
-                        <Text style={styles.deleteChatText}>×</Text>
+                        <Svg
+                          width={16}
+                          height={16}
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke={colors.mutedForeground}
+                          strokeWidth={1.7}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <Path d="M3 6h18M8 6V4h8v2m-11 0 1 14h12l1-14M10 11v5m4-5v5" />
+                        </Svg>
                       </Pressable>
                     </View>
                   ))}
@@ -579,27 +595,25 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
             </SafeAreaView>
           </Modal>
 
-          {/* Core */}
-          <View style={{ alignItems: "center", paddingTop: empty ? 56 : 16 }}>
-            <Core mode={mode} small={!empty} />
-            {empty && (
-              <View style={{ marginTop: 32, alignItems: "center" }}>
-                <Text style={styles.title}>J.A.R.V.I.S</Text>
-                <Text style={[styles.mono, { marginTop: 8, letterSpacing: 3 }]}>
-                  JUST A RATHER VERY INTELLIGENT SYSTEM
-                </Text>
-              </View>
-            )}
-          </View>
-
           {/* Conversation */}
           <ScrollView
             ref={scrollRef}
             style={{ flex: 1, marginTop: 16 }}
-            contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 16 }}
+            contentContainerStyle={{ flexGrow: 1, paddingHorizontal: 20, paddingBottom: 16 }}
             onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
             keyboardShouldPersistTaps="handled"
           >
+            <View style={{ alignItems: "center", paddingTop: empty ? 56 : 16 }}>
+              <Core mode={mode} small={!empty} />
+              {empty && (
+                <View style={{ marginTop: 32, alignItems: "center" }}>
+                  <Text style={styles.title}>J.A.R.V.I.S</Text>
+                  <Text style={[styles.mono, { marginTop: 8, letterSpacing: 3 }]}>
+                    JUST A RATHER VERY INTELLIGENT SYSTEM
+                  </Text>
+                </View>
+              )}
+            </View>
             {messages.map((m, i) =>
               m.role === "user" ? (
                 <View key={i} style={{ alignItems: "flex-end", marginBottom: 20 }}>
@@ -706,6 +720,8 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                 onSubmitEditing={() => send(input)}
                 placeholder={mode === "listening" ? "Listening…" : "Ask Jarvis anything"}
                 placeholderTextColor={colors.mutedForeground}
+                selectionColor={colors.primary}
+                keyboardAppearance="dark"
                 returnKeyType="send"
                 accessibilityLabel="Message Jarvis"
                 style={styles.input}
@@ -757,8 +773,8 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
               )}
             </View>
           </View>
-        </KeyboardAvoidingView>
-      </SafeAreaView>
+        </SafeAreaView>
+      </KeyboardAvoidingView>
     </View>
   );
 }
@@ -810,7 +826,6 @@ const styles = StyleSheet.create({
   chatItemActive: { backgroundColor: "rgba(77,216,236,0.08)", borderColor: "rgba(77,216,236,0.35)" },
   chatItemContent: { flex: 1, paddingVertical: 7 },
   deleteChatButton: { width: 30, height: 34, alignItems: "center", justifyContent: "center" },
-  deleteChatText: { color: colors.mutedForeground, fontFamily: fonts.sans, fontSize: 22, lineHeight: 24 },
   chatItemTitle: { fontFamily: fonts.sans, fontSize: 13, color: colors.foreground },
   chatItemTitleActive: { color: colors.primary },
   chatItemPreview: { marginTop: 4, fontFamily: fonts.sans, fontSize: 11, color: colors.mutedForeground },
@@ -846,7 +861,14 @@ const styles = StyleSheet.create({
   assistantText: { fontFamily: fonts.sans, fontSize: 14.5, lineHeight: 22, color: "rgba(230,238,242,0.9)", marginTop: 4 },
   inputWrap: { paddingHorizontal: 16, paddingBottom: 12, paddingTop: 8 },
   inputBar: { flexDirection: "row", alignItems: "center", borderRadius: 999, padding: 6, gap: 8 },
-  input: { flex: 1, fontFamily: fonts.sans, fontSize: 15, color: colors.foreground, paddingVertical: 8 },
+  input: {
+    flex: 1,
+    fontSize: 16,
+    color: "#FFFFFF",
+    paddingVertical: 8,
+    minHeight: 44,
+    textAlignVertical: "center",
+  },
   circleBtn: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
   addButton: { borderWidth: 1, borderColor: colors.border, backgroundColor: "transparent" },
   addButtonActive: { backgroundColor: "rgba(77,216,236,0.12)", borderColor: "rgba(77,216,236,0.6)" },

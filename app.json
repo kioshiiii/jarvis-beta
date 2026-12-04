@@ -9,7 +9,9 @@
     "ios": {
       "supportsTablet": false
     },
-    "android": {},
+    "android": {
+      "softwareKeyboardLayoutMode": "resize"
+    },
     "plugins": [
       "expo-font",
       [
