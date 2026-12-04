@@ -97,7 +97,7 @@ const styles = StyleSheet.create({
   center: { flex: 1, alignItems: "center", justifyContent: "center", paddingTop: 40 },
   titleWrap: { marginTop: 32, alignItems: "center" },
   title: { fontFamily: fonts.display, fontSize: 34, letterSpacing: 12, color: colors.foreground },
-  subtitle: { marginTop: 8, fontFamily: fonts.mono, fontSize: 10, letterSpacing: 3, color: colors.mutedForeground },
+  subtitle: { marginTop: 8, fontFamily: fonts.mono, fontSize: 10, letterSpacing: 3, color: colors.mutedForeground, textAlign: "center" },
   bottom: { paddingHorizontal: 28, paddingBottom: 56 },
   log: { minHeight: 96, justifyContent: "flex-end", marginBottom: 20, gap: 4 },
   logLine: { fontFamily: fonts.mono, fontSize: 10, letterSpacing: 1.5, color: colors.mutedForeground },

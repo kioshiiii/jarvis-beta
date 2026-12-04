@@ -853,7 +853,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
               {empty && (
                 <View style={{ marginTop: 32, alignItems: "center" }}>
                   <Text style={styles.title}>J.A.R.V.I.S</Text>
-                  <Text style={[styles.mono, { marginTop: 8, letterSpacing: 3 }]}>
+                  <Text style={[styles.mono, { marginTop: 8, letterSpacing: 3, textAlign: "center" }]}>
                     JUST A RATHER VERY INTELLIGENT SYSTEM
                   </Text>
                 </View>
