@@ -29,6 +29,14 @@
           "microphonePermission": "Allow JARVIS to listen to your voice input.",
           "speechRecognitionPermission": "Allow JARVIS to convert speech to text."
         }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#0a0e13",
+          "image": "./assets/icon.png",
+          "imageWidth": 120
+        }
       ]
     ]
   }

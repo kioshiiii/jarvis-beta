@@ -7,6 +7,7 @@ import type { ScrollViewInstance } from "react-native";
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useFonts } from "expo-font";
 import { requireOptionalNativeModule } from "expo";
+import * as SplashScreen from "expo-splash-screen";
 import { ChakraPetch_600SemiBold } from "@expo-google-fonts/chakra-petch";
 import { IBMPlexSans_400Regular } from "@expo-google-fonts/ibm-plex-sans";
 import { IBMPlexMono_400Regular } from "@expo-google-fonts/ibm-plex-mono";
@@ -20,23 +21,39 @@ import { fetch } from "expo/fetch";
 import { Background } from "./src/Background";
 import { Core, Mode } from "./src/Core";
 import { colors, fonts } from "./src/theme";
+import { LoadingScreen } from "./src/LoadingScreen";
 
-type Msg = { role: "user" | "assistant"; content: string; attachments?: Attachment[] };
+type Msg = { role: "user" | "assistant"; content: string; timestamp: number; attachments?: Attachment[] };
 type Attachment = { id: string; uri: string; name: string; kind: "image" | "file"; mimeType?: string };
 type AttachmentAction = "camera" | "photos" | "files";
-type Chat = { id: string; title: string; messages: Msg[] };
+type Chat = { id: string; title: string; createdAt: number; updatedAt: number; messages: Msg[] };
 type ChatState = { chats: Chat[]; activeChatId: string };
 
 let chatSequence = 0;
-const createChat = (): Chat => ({
-  id: `${Date.now()}-${++chatSequence}`,
-  title: "New conversation",
-  messages: [],
-});
+const createChat = (): Chat => {
+  const now = Date.now();
+  return {
+    id: `${now}-${++chatSequence}`,
+    title: "New conversation",
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+  };
+};
 
 function getChatTitle(message: string, attachments: Attachment[]) {
   const title = message.trim() || attachments[0]?.name || "New conversation";
   return title.length > 32 ? `${title.slice(0, 29)}...` : title;
+}
+
+function formatTimestamp(timestamp: number) {
+  return new Date(timestamp).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
 const STATUS: Record<Mode, string> = {
@@ -47,6 +64,8 @@ const STATUS: Record<Mode, string> = {
 };
 
 const API = process.env.EXPO_PUBLIC_TTS_URL; // one server handles /chat and /speak
+
+void SplashScreen.preventAutoHideAsync();
 
 type SpeechRecognitionModule = {
   requestPermissionsAsync(): Promise<{ granted: boolean }>;
@@ -161,19 +180,26 @@ function Jarvis() {
 const send = useCallback(async (text: string, sentAttachments: Attachment[] = attachments) => {
   const q = text.trim();
   if ((!q && sentAttachments.length === 0) || modeRef.current === "thinking") return;
-  const next: Msg[] = [...messages, { role: "user", content: q, attachments: sentAttachments }];
+  const next: Msg[] = [...messages, { role: "user", content: q, timestamp: Date.now(), attachments: sentAttachments }];
   const chatId = activeChatId;
   const title = messages.length === 0 ? getChatTitle(q, sentAttachments) : activeChat?.title;
 
-  const setAssistant = (content: string) =>
+  const setAssistant = (content: string) => {
+    const timestamp = Date.now();
     setChatState((current) => ({
       ...current,
       chats: current.chats.map((chat) =>
         chat.id === chatId
-          ? { ...chat, title: title ?? chat.title, messages: [...next, { role: "assistant", content }] }
+          ? {
+              ...chat,
+              title: title ?? chat.title,
+              updatedAt: timestamp,
+              messages: [...next, { role: "assistant", content, timestamp }],
+            }
           : chat
       ),
     }));
+  };
 
   setAssistant("");
   setInput("");
@@ -308,7 +334,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
             ...current,
             chats: current.chats.map((chat) =>
               chat.id === activeChatId
-                ? { ...chat, title: "New conversation", messages: [] }
+                ? { ...chat, title: "New conversation", updatedAt: Date.now(), messages: [] }
                 : chat
             ),
           }));
@@ -606,6 +632,9 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                         <Text numberOfLines={1} style={styles.chatItemPreview}>
                           {chat.messages.length ? chat.messages[0].content || chat.messages[0].attachments?.[0]?.name : "No messages yet"}
                         </Text>
+                        <Text numberOfLines={1} style={styles.chatItemTimestamp}>
+                          {formatTimestamp(chat.updatedAt || chat.createdAt)}
+                        </Text>
                       </Pressable>
                       <Pressable
                         onPress={() => deleteChat(chat.id, chat.title)}
@@ -778,10 +807,14 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                       </View>
                     ))}
                   </View>
+                  <Text style={styles.messageTimestamp}>{formatTimestamp(m.timestamp)}</Text>
                 </View>
               ) : (
                 <View key={i} style={styles.assistant}>
-                  <Text style={[styles.mono, { color: colors.primary, fontSize: 9, letterSpacing: 3 }]}>JARVIS</Text>
+                  <View style={styles.messageMeta}>
+                    <Text style={[styles.mono, { color: colors.primary, fontSize: 9, letterSpacing: 3 }]}>JARVIS</Text>
+                    <Text style={styles.messageTimestamp}>{formatTimestamp(m.timestamp)}</Text>
+                  </View>
                   {m.content ? (
                     <Text style={styles.assistantText}>{m.content}</Text>
                   ) : (
@@ -926,11 +959,34 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
 }
 
 export default function App() {
-  const [loaded] = useFonts({ ChakraPetch_600SemiBold, IBMPlexSans_400Regular, IBMPlexMono_400Regular });
-  if (!loaded) return <View style={styles.root} />;
+  const [loaded, fontError] = useFonts({ ChakraPetch_600SemiBold, IBMPlexSans_400Regular, IBMPlexMono_400Regular });
+  const [appReady, setAppReady] = useState(false);
+  const [bootScreenVisible, setBootScreenVisible] = useState(false);
+  const handleBootDone = useCallback(() => setBootScreenVisible(false), []);
+
+  useEffect(() => {
+    if (!loaded && !fontError) return;
+    if (fontError) console.error("Could not load app fonts:", fontError);
+    let active = true;
+    SplashScreen.hideAsync().then(
+      () => {
+        if (active) {
+          setAppReady(true);
+          setBootScreenVisible(true);
+        }
+      },
+      (error: unknown) => console.error("Could not hide the native splash screen:", error)
+    );
+    return () => {
+      active = false;
+    };
+  }, [fontError, loaded]);
+
+  if ((!loaded && !fontError) || !appReady) return <View style={styles.root} />;
   return (
     <SafeAreaProvider>
       <Jarvis />
+      {bootScreenVisible && <LoadingScreen onDone={handleBootDone} />}
     </SafeAreaProvider>
   );
 }
@@ -975,6 +1031,7 @@ const styles = StyleSheet.create({
   chatItemTitle: { fontFamily: fonts.sans, fontSize: 13, color: colors.foreground },
   chatItemTitleActive: { color: colors.primary },
   chatItemPreview: { marginTop: 4, fontFamily: fonts.sans, fontSize: 11, color: colors.mutedForeground },
+  chatItemTimestamp: { marginTop: 4, fontFamily: fonts.mono, fontSize: 9, color: colors.mutedForeground },
   menuFooter: { marginTop: "auto", paddingVertical: 18, borderTopWidth: 1, borderTopColor: colors.border },
   statusRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   statusItem: { flexDirection: "row", alignItems: "center", gap: 7 },
@@ -1016,6 +1073,8 @@ const styles = StyleSheet.create({
   sentAttachmentName: { flexShrink: 1, fontFamily: fonts.sans, fontSize: 11, color: colors.foreground },
   assistant: { borderLeftWidth: 1, borderLeftColor: "rgba(77,216,236,0.5)", paddingLeft: 14, marginBottom: 20 },
   assistantText: { fontFamily: fonts.sans, fontSize: 14.5, lineHeight: 22, color: "rgba(230,238,242,0.9)", marginTop: 4 },
+  messageMeta: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginRight: 4 },
+  messageTimestamp: { marginTop: 5, fontFamily: fonts.mono, fontSize: 9, letterSpacing: 0.5, color: colors.mutedForeground },
   inputWrap: { paddingHorizontal: 16, paddingBottom: 12, paddingTop: 8 },
   inputBar: { flexDirection: "row", alignItems: "center", borderRadius: 999, padding: 6, gap: 8 },
   input: {
