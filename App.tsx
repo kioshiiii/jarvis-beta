@@ -419,7 +419,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === "ios" ? "padding" : "height"}
-        keyboardVerticalOffset={Platform.OS === "android" ? 0 : insets.top}
+        keyboardVerticalOffset={Platform.OS === "android" ? -32 : insets.top}
       >
         <SafeAreaView style={{ flex: 1 }}>
           {/* Status bar */}
