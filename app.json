@@ -7,10 +7,25 @@
     "userInterfaceStyle": "dark",
     "backgroundColor": "#0a0e13",
     "ios": {
-      "supportsTablet": false
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSSpeechRecognitionUsageDescription": "Allow JARVIS to convert speech to text.",
+        "NSMicrophoneUsageDescription": "Allow JARVIS to listen to your voice input."
+      }
     },
     "android": {
-      "softwareKeyboardLayoutMode": "resize"
+      "package": "com.kioshiiii.jarvis",
+      "softwareKeyboardLayoutMode": "resize",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0a0e13"
+      },
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+      ]
     },
     "plugins": [
       "expo-font",
@@ -37,6 +52,12 @@
           "imageWidth": 120
         }
       ]
-    ]
+    ],
+    "icon": "./assets/icon.png",
+    "extra": {
+      "eas": {
+        "projectId": "1b9ccd31-0165-40d7-90bd-620363746cb7"
+      }
+    }
   }
 }

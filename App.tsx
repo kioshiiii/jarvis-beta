@@ -16,11 +16,16 @@ import * as Clipboard from "expo-clipboard";
 import * as ImagePicker from "expo-image-picker";
 import { createAudioPlayer } from "expo-audio";
 import { fetch } from "expo/fetch";
+import { randomUUID } from "expo-crypto";
 
 import { Background } from "./src/Background";
 import { Core, Mode } from "./src/Core";
 import { colors, fonts } from "./src/theme";
 import { LoadingScreen } from "./src/LoadingScreen";
+import {
+  loadChats, saveMessages, renameChat, deleteChatRemote, clearChatRemote,
+  deleteAllChatsRemote, setFeedbackRemote, authHeaders,
+} from "./src/chatStore";
 
 type Attachment = {
   id: string;
@@ -49,7 +54,7 @@ const createAttachmentId = () => `${Date.now()}-${++attachmentSequence}`;
 const createChat = (): Chat => {
   const now = Date.now();
   return {
-    id: `${now}-${++chatSequence}`,
+    id: randomUUID(),
     title: "New conversation",
     createdAt: now,
     updatedAt: now,
@@ -306,6 +311,20 @@ function Jarvis() {
     };
   }, []);
 
+  // Load saved conversations from Supabase on startup.
+  useEffect(() => {
+    let cancelled = false;
+    loadChats().then((saved) => {
+      if (cancelled || saved.length === 0) return;
+      setChatState((current) => {
+        const known = new Set(current.chats.map((chat) => chat.id));
+        const older = saved.filter((chat) => !known.has(chat.id));
+        return { ...current, chats: [...current.chats, ...older] };
+      });
+    });
+    return () => { cancelled = true; };
+  }, []);
+
   useEffect(() => () => {
     const player = voiceRef.current;
     voiceRef.current = null;
@@ -380,7 +399,7 @@ const send = useCallback(async (text: string, selectedAttachments = attachments)
     try {
       const res = await fetch(`${API}/chat`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...(await authHeaders()) },
         body: JSON.stringify({
           messages: next.slice(-20).map((message) => {
             if (message.role !== "user") return { role: message.role, content: message.content };
@@ -430,10 +449,21 @@ const send = useCallback(async (text: string, selectedAttachments = attachments)
     setAssistant(reply);
   }
 
+  // Save this exchange to Supabase (the chat row and both messages).
+  if (reply) {
+    void saveMessages(
+      { id: chatId, title: title ?? "New conversation", createdAt: activeChat?.createdAt ?? Date.now() },
+      [next[next.length - 1], { role: "assistant", content: reply, timestamp: assistantTimestamp }]
+    );
+  }
+
   if (voiceOut && API && reply) {
     setMode("speaking");
     try {
-      const player = createAudioPlayer({ uri: `${API}/speak?text=${encodeURIComponent(reply)}` });
+      const player = createAudioPlayer({
+        uri: `${API}/speak?text=${encodeURIComponent(reply)}`,
+        headers: await authHeaders(),
+      });
       voiceRef.current = player;
       const messageKey = `${chatId}:${assistantTimestamp}`;
       voiceMessageKeyRef.current = messageKey;
@@ -507,6 +537,7 @@ const send = useCallback(async (text: string, selectedAttachments = attachments)
         style: "destructive",
         onPress: () => {
           stopVoicePlayback();
+          void clearChatRemote(activeChatId);
           setChatState((current) => ({
             ...current,
             chats: current.chats.map((chat) =>
@@ -534,6 +565,7 @@ const send = useCallback(async (text: string, selectedAttachments = attachments)
         style: "destructive",
         onPress: () => {
           stopVoicePlayback();
+          void deleteAllChatsRemote();
           const chat = createChat();
           setChatState({ chats: [chat], activeChatId: chat.id });
           setInput("");
@@ -559,6 +591,7 @@ const send = useCallback(async (text: string, selectedAttachments = attachments)
       ...current,
       chats: current.chats.map((chat) => chat.id === chatId ? { ...chat, title } : chat),
     }));
+    void renameChat(chatId, title);
     setEditingChatId(null);
     setEditedChatTitle("");
   }
@@ -576,6 +609,7 @@ const send = useCallback(async (text: string, selectedAttachments = attachments)
         text: "Delete",
         style: "destructive",
         onPress: () => {
+          void deleteChatRemote(chatId);
           const replacementChat = createChat();
           setChatState((current) => {
             const remainingChats = current.chats.filter((chat) => chat.id !== chatId);
@@ -645,6 +679,8 @@ const send = useCallback(async (text: string, selectedAttachments = attachments)
   }
 
   function toggleFeedback(timestamp: number, feedback: "like" | "dislike") {
+    const existing = messages.find((m) => m.role === "assistant" && m.timestamp === timestamp)?.feedback;
+    void setFeedbackRemote(activeChatId, timestamp, existing === feedback ? null : feedback);
     setChatState((current) => ({
       ...current,
       chats: current.chats.map((chat) => chat.id !== activeChatId ? chat : {
@@ -670,7 +706,7 @@ const send = useCallback(async (text: string, selectedAttachments = attachments)
     }
   }
 
-  function playAssistantResponse(messageKey: string, content: string) {
+  async function playAssistantResponse(messageKey: string, content: string) {
     if (!API) {
       Alert.alert("Voice replay unavailable", "Configure the voice server to replay responses aloud.");
       return;
@@ -685,7 +721,10 @@ const send = useCallback(async (text: string, selectedAttachments = attachments)
     stopVoicePlayback();
 
     try {
-      const player = createAudioPlayer({ uri: `${API}/speak?text=${encodeURIComponent(content)}` });
+      const player = createAudioPlayer({
+        uri: `${API}/speak?text=${encodeURIComponent(content)}`,
+        headers: await authHeaders(),
+      });
       voiceRef.current = player;
       voiceMessageKeyRef.current = messageKey;
       setPlayingMessageKey(messageKey);
