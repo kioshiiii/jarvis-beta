@@ -16,6 +16,13 @@
       "expo-font",
       "expo-audio",
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow JARVIS to attach photos for analysis.",
+          "cameraPermission": "Allow JARVIS to take photos for analysis."
+        }
+      ],
+      [
         "expo-speech-recognition",
         {
           "microphonePermission": "Allow JARVIS to listen to your voice input.",

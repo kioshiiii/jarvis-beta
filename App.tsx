@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ActivityIndicator, Alert, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StatusBar, Switch,
+  ActivityIndicator, Alert, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StatusBar, Switch,
   StyleSheet, Text, TextInput, View,
 } from "react-native";
 import type { ScrollViewInstance } from "react-native";
@@ -11,8 +11,11 @@ import * as SplashScreen from "expo-splash-screen";
 import { ChakraPetch_600SemiBold } from "@expo-google-fonts/chakra-petch";
 import { IBMPlexSans_400Regular } from "@expo-google-fonts/ibm-plex-sans";
 import { IBMPlexMono_400Regular } from "@expo-google-fonts/ibm-plex-mono";
-import Svg, { G, Path, Rect } from "react-native-svg";
+import Svg, { Circle, G, Path, Rect } from "react-native-svg";
 import * as Clipboard from "expo-clipboard";
+import * as DocumentPicker from "expo-document-picker";
+import * as FileSystem from "expo-file-system/legacy";
+import * as ImagePicker from "expo-image-picker";
 import { createAudioPlayer } from "expo-audio";
 import { fetch } from "expo/fetch";
 
@@ -21,16 +24,30 @@ import { Core, Mode } from "./src/Core";
 import { colors, fonts } from "./src/theme";
 import { LoadingScreen } from "./src/LoadingScreen";
 
+type Attachment = {
+  id: string;
+  name: string;
+  mimeType: string;
+  uri: string;
+  size?: number;
+  kind: "image" | "text";
+  base64?: string;
+  text?: string;
+};
+type MessageAttachment = Omit<Attachment, "base64">;
 type Msg = {
   role: "user" | "assistant";
   content: string;
   timestamp: number;
   feedback?: "like" | "dislike";
+  attachments?: MessageAttachment[];
 };
 type Chat = { id: string; title: string; createdAt: number; updatedAt: number; messages: Msg[] };
 type ChatState = { chats: Chat[]; activeChatId: string };
 
 let chatSequence = 0;
+let attachmentSequence = 0;
+const createAttachmentId = () => `${Date.now()}-${++attachmentSequence}`;
 const createChat = (): Chat => {
   const now = Date.now();
   return {
@@ -89,6 +106,16 @@ const HOME_ACTIONS = [
 ] as const;
 
 const API = process.env.EXPO_PUBLIC_TTS_URL; // one server handles /chat and /speak
+const MAX_ATTACHMENTS = 4;
+const MAX_IMAGES = 3;
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_TEXT_FILE_BYTES = 512 * 1024;
+const MAX_TEXT_CONTENT_LENGTH = 20_000;
+const TEXT_FILE_EXTENSIONS = new Set([
+  "txt", "md", "csv", "json", "xml", "html", "htm", "log", "yaml", "yml",
+  "ts", "tsx", "js", "jsx", "py", "css", "sql", "java", "go", "rs", "sh", "ps1",
+]);
 
 void SplashScreen.preventAutoHideAsync();
 
@@ -138,8 +165,10 @@ function Jarvis() {
   const activeChat = chats.find((chat) => chat.id === activeChatId);
   const messages = activeChat?.messages ?? [];
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [attachmentPickerOpen, setAttachmentPickerOpen] = useState(false);
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editedChatTitle, setEditedChatTitle] = useState("");
   const [mode, setMode] = useState<Mode>("idle");
@@ -153,7 +182,212 @@ function Jarvis() {
   const modeRef = useRef<Mode>("idle");
   modeRef.current = mode;
   const voiceRef = useRef<ReturnType<typeof createAudioPlayer> | null>(null);
+  const voiceMessageKeyRef = useRef<string | null>(null);
+  const pendingAttachmentAction = useRef<(() => void) | null>(null);
   const clock = useClock();
+
+  function remainingImageSlots() {
+    return Math.min(
+      MAX_ATTACHMENTS - attachments.length,
+      MAX_IMAGES - attachments.filter((item) => item.kind === "image").length
+    );
+  }
+
+  function addPickedImages(assets: Array<{
+    base64?: string | null;
+    fileName?: string | null;
+    fileSize?: number;
+    uri: string;
+  }>) {
+    const selected: Attachment[] = [];
+    const issues: string[] = [];
+    let totalBytes = attachments.reduce((total, item) => total + (item.base64?.length ?? 0) * 0.75, 0);
+
+    for (const [index, asset] of assets.entries()) {
+      const base64 = asset.base64;
+      if (!base64) {
+        issues.push(`${asset.fileName || `Photo ${index + 1}`}: the image could not be read.`);
+        continue;
+      }
+      const size = asset.fileSize ?? base64.length * 0.75;
+      const imageCount = attachments.filter((item) => item.kind === "image").length +
+        selected.filter((item) => item.kind === "image").length;
+      if (imageCount >= MAX_IMAGES) {
+        issues.push(`${asset.fileName || `Photo ${index + 1}`}: you can attach up to ${MAX_IMAGES} images per message.`);
+        continue;
+      }
+      if (size > MAX_ATTACHMENT_BYTES || totalBytes + size > MAX_TOTAL_IMAGE_BYTES) {
+        issues.push(`${asset.fileName || `Photo ${index + 1}`}: image size limit exceeded.`);
+        continue;
+      }
+      totalBytes += size;
+      selected.push({
+        id: createAttachmentId(),
+        name: asset.fileName || `Photo ${index + 1}`,
+        mimeType: "image/jpeg",
+        uri: asset.uri,
+        size,
+        kind: "image",
+        base64,
+      });
+    }
+
+    setAttachments((current) => [...current, ...selected].slice(0, MAX_ATTACHMENTS));
+    if (issues.length) Alert.alert("Some photos were skipped", issues.join("\n"));
+  }
+
+  async function pickPhotos() {
+    const remaining = remainingImageSlots();
+    if (remaining <= 0) {
+      Alert.alert("Image limit", `You can attach up to ${MAX_IMAGES} images per message.`);
+      return;
+    }
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"],
+        allowsMultipleSelection: true,
+        selectionLimit: remaining,
+        quality: 0.7,
+        base64: true,
+      });
+      if (result.canceled) return;
+      addPickedImages(result.assets);
+    } catch (error) {
+      Alert.alert("Could not open photos", error instanceof Error ? error.message : "Please try again.");
+    }
+  }
+
+  async function pickCamera() {
+    if (remainingImageSlots() <= 0) {
+      Alert.alert("Image limit", `You can attach up to ${MAX_IMAGES} images per message.`);
+      return;
+    }
+    try {
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ["images"],
+        quality: 0.7,
+        base64: true,
+      });
+      if (!result.canceled) addPickedImages(result.assets);
+    } catch (error) {
+      Alert.alert("Could not open camera", error instanceof Error ? error.message : "Please try again.");
+    }
+  }
+
+  async function pickFiles() {
+    const remaining = MAX_ATTACHMENTS - attachments.length;
+    if (remaining <= 0) {
+      Alert.alert("Attachment limit", `You can attach up to ${MAX_ATTACHMENTS} items per message.`);
+      return;
+    }
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: "*/*",
+        multiple: true,
+        copyToCacheDirectory: true,
+      });
+      if (result.canceled) return;
+
+      const selected: Attachment[] = [];
+      const issues: string[] = [];
+      let imageBytes = attachments.reduce((total, item) => total + (item.base64?.length ?? 0) * 0.75, 0);
+      for (let index = 0; index < result.assets.length; index += 1) {
+        const asset = result.assets[index];
+        if (selected.length >= remaining) {
+          issues.push(`Only ${remaining} additional item(s) fit in this message.`);
+          break;
+        }
+
+        try {
+          const extension = asset.name.split(".").pop()?.toLowerCase() ?? "";
+          const rawMimeType = asset.mimeType?.toLowerCase() ?? "";
+          const mimeType = rawMimeType === "image/jpg"
+            ? "image/jpeg"
+            : rawMimeType === "image/x-png" ? "image/png" : rawMimeType;
+          const isImage = mimeType.startsWith("image/") || ["jpg", "jpeg", "png", "webp", "gif"].includes(extension);
+          const size = asset.size;
+
+          if (isImage) {
+            const imageCount = attachments.filter((item) => item.kind === "image").length +
+              selected.filter((item) => item.kind === "image").length;
+            if (imageCount >= MAX_IMAGES) {
+              issues.push(`${asset.name}: you can attach up to ${MAX_IMAGES} images per message.`);
+              continue;
+            }
+            const imageType = mimeType.startsWith("image/") ? mimeType : `image/${extension === "jpg" ? "jpeg" : extension}`;
+            if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(imageType)) {
+              issues.push(`${asset.name}: use a JPEG, PNG, WebP, or GIF image.`);
+              continue;
+            }
+            if (size !== undefined && size > MAX_ATTACHMENT_BYTES) {
+              issues.push(`${asset.name}: images must be under 5 MB.`);
+              continue;
+            }
+            const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: "base64" });
+            const actualSize = size ?? base64.length * 0.75;
+            if (actualSize > MAX_ATTACHMENT_BYTES || imageBytes + actualSize > MAX_TOTAL_IMAGE_BYTES) {
+              issues.push(`${asset.name}: image size limit exceeded.`);
+              continue;
+            }
+            imageBytes += actualSize;
+            selected.push({
+              id: createAttachmentId(),
+              name: asset.name,
+              mimeType: imageType,
+              uri: asset.uri,
+              size: actualSize,
+              kind: "image",
+              base64,
+            });
+            continue;
+          }
+
+          if (!TEXT_FILE_EXTENSIONS.has(extension)) {
+            issues.push(`${asset.name}: only text/code files and common image formats can be scanned.`);
+            continue;
+          }
+          if (size !== undefined && size > MAX_TEXT_FILE_BYTES) {
+            issues.push(`${asset.name}: text files must be under 512 KB.`);
+            continue;
+          }
+          const text = await FileSystem.readAsStringAsync(asset.uri);
+          selected.push({
+            id: createAttachmentId(),
+            name: asset.name,
+            mimeType: mimeType || "text/plain",
+            uri: asset.uri,
+            size,
+            kind: "text",
+            text: text.slice(0, MAX_TEXT_CONTENT_LENGTH),
+          });
+        } catch (error) {
+          issues.push(`${asset.name}: ${error instanceof Error ? error.message : "Could not read this file."}`);
+        }
+      }
+
+      setAttachments((current) => [...current, ...selected].slice(0, MAX_ATTACHMENTS));
+      if (issues.length) Alert.alert("Some files were skipped", issues.join("\n"));
+    } catch (error) {
+      Alert.alert("Could not read files", error instanceof Error ? error.message : "Please try again.");
+    }
+  }
+
+  function chooseAttachmentSource() {
+    if (mode === "thinking") return;
+    setAttachmentPickerOpen(true);
+  }
+
+  function closeAttachmentPicker(action?: () => void) {
+    pendingAttachmentAction.current = action ?? null;
+    setAttachmentPickerOpen(false);
+    if (action) setTimeout(runPendingAttachmentAction, 450);
+  }
+
+  function runPendingAttachmentAction() {
+    const action = pendingAttachmentAction.current;
+    pendingAttachmentAction.current = null;
+    action?.();
+  }
 
   const speechStarting = useRef(false);
   useEffect(() => {
@@ -180,16 +414,36 @@ function Jarvis() {
   }, []);
 
   useEffect(() => () => {
-    voiceRef.current?.remove();
+    const player = voiceRef.current;
+    voiceRef.current = null;
+    voiceMessageKeyRef.current = null;
+    if (player) player.muted = true;
+    player?.pause();
+    player?.remove();
   }, []);
 
-const send = useCallback(async (text: string) => {
+const send = useCallback(async (text: string, selectedAttachments = attachments) => {
   const q = text.trim();
-  if (!q || modeRef.current === "thinking") return;
-  const next: Msg[] = [...messages, { role: "user", content: q, timestamp: Date.now() }];
+  if ((!q && selectedAttachments.length === 0) || modeRef.current === "thinking") return;
+  const prompt = q || "Please analyze the attached file(s) and summarize the important details.";
+  const imageBytes = selectedAttachments.reduce((total, item) => total + (item.base64?.length ?? 0) * 0.75, 0);
+  if (imageBytes > MAX_TOTAL_IMAGE_BYTES) {
+    Alert.alert("Attachments too large", "Please send fewer or smaller images (12 MB total maximum).");
+    return;
+  }
+  const safeAttachments: MessageAttachment[] = selectedAttachments.map(({ base64: _base64, ...item }) => item);
+  const next: Msg[] = [
+    ...messages,
+    {
+      role: "user",
+      content: q,
+      timestamp: Date.now(),
+      attachments: safeAttachments,
+    },
+  ];
   const chatId = activeChatId;
   const title = messages.length === 0 && activeChat?.title === "New conversation"
-    ? getChatTitle(q)
+    ? getChatTitle(q || selectedAttachments[0].name)
     : activeChat?.title;
 
   let assistantTimestamp = Date.now();
@@ -213,13 +467,15 @@ const send = useCallback(async (text: string) => {
 
   setAssistant("");
   setInput("");
-  voiceRef.current?.remove();
-  voiceRef.current = null;
-  setPlayingMessageKey(null);
+  setAttachments([]);
+  stopVoicePlayback();
   setMode("thinking");
 
   let reply = "";
-  if (!API) {
+  if (!API && selectedAttachments.length > 0) {
+    reply = "File and image analysis needs a configured AI server. Connect the server, then send the attachment again.";
+    setAssistant(reply);
+  } else if (!API) {
     // no server configured: canned reply
     await sleep(900);
     for (const word of nextReply().split(" ")) {
@@ -233,14 +489,36 @@ const send = useCallback(async (text: string) => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          messages: next.slice(-20).map(({ role, content }) => ({ role, content })),
+          messages: next.slice(-20).map((message) => {
+            if (message.role !== "user") return { role: message.role, content: message.content };
+            const currentAttachments = message === next[next.length - 1] ? selectedAttachments : [];
+            const textParts = [
+              message.content || (currentAttachments.length ? prompt : ""),
+              ...message.attachments
+                ?.filter((item) => item.kind === "text" && item.text)
+                .map((item) => `Attached file: ${item.name}\n${item.text}`) ?? [],
+            ].filter(Boolean);
+            const parts: Array<Record<string, unknown>> = [{ type: "text", text: textParts.join("\n\n") }];
+            currentAttachments
+              .filter((item) => item.kind === "image" && item.base64)
+              .forEach((item) => {
+                parts.push({
+                  type: "image_url",
+                  image_url: { url: `data:${item.mimeType};base64,${item.base64}` },
+                });
+              });
+            return currentAttachments.length ? { role: message.role, content: parts } : {
+              role: message.role,
+              content: textParts.join("\n\n"),
+            };
+          }),
         }),
       });
       if (!res.ok || !res.body) {
-        reply =
-          res.status === 429
-            ? "Too many requests at once, sir. Give me a moment and try again."
-            : "I couldn't reach my core systems. Please try again.";
+        const detail = (await res.text()).trim().slice(0, 320);
+        reply = res.status === 429
+          ? "Too many requests at once, sir. Give me a moment and try again."
+          : `I couldn't process that request (HTTP ${res.status}). ${detail || "The server returned an empty error."}`;
       } else {
         const reader = res.body.getReader();
         const dec = new TextDecoder();
@@ -264,13 +542,20 @@ const send = useCallback(async (text: string) => {
     try {
       const player = createAudioPlayer({ uri: `${API}/speak?text=${encodeURIComponent(reply)}` });
       voiceRef.current = player;
-      setPlayingMessageKey(`${chatId}:${assistantTimestamp}`);
+      const messageKey = `${chatId}:${assistantTimestamp}`;
+      voiceMessageKeyRef.current = messageKey;
+      setPlayingMessageKey(messageKey);
       player.addListener("playbackStatusUpdate", (st) => {
         if (voiceRef.current !== player) return;
         if (st.error || st.didJustFinish) {
           voiceRef.current = null;
+          voiceMessageKeyRef.current = null;
           setPlayingMessageKey(null);
           setMode((current) => current === "speaking" ? "idle" : current);
+          if (st.error) {
+            player.muted = true;
+            player.pause();
+          }
           player.remove();
           if (st.error) Alert.alert("Could not play response", st.error);
         }
@@ -278,9 +563,7 @@ const send = useCallback(async (text: string) => {
       player.play();
       return;
     } catch (error) {
-      voiceRef.current?.remove();
-      voiceRef.current = null;
-      setPlayingMessageKey(null);
+      stopVoicePlayback();
       Alert.alert(
         "Could not play response",
         error instanceof Error ? error.message : "Please try again."
@@ -291,7 +574,7 @@ const send = useCallback(async (text: string) => {
     await sleep(Math.min(4000, reply.length * 25));
   }
   setMode("idle");
-}, [activeChat?.title, activeChatId, messages, voiceOut]);
+}, [activeChat?.title, activeChatId, attachments, messages, voiceOut]);
 
   function startNewChat() {
     if (mode === "thinking") return;
@@ -300,9 +583,11 @@ const send = useCallback(async (text: string) => {
       setMenuOpen(false);
       return;
     }
+    stopVoicePlayback();
     const chat = createChat();
     setChatState((current) => ({ chats: [chat, ...current.chats], activeChatId: chat.id }));
     setInput("");
+    setAttachments([]);
     if (mode === "listening") SpeechRecognition?.abort();
     setMode("idle");
     setMenuOpen(false);
@@ -310,9 +595,11 @@ const send = useCallback(async (text: string) => {
 
   function openChat(chatId: string) {
     if (mode === "thinking") return;
+    stopVoicePlayback();
     cancelEditingChat();
     setChatState((current) => ({ ...current, activeChatId: chatId }));
     setInput("");
+    setAttachments([]);
     if (mode === "listening") SpeechRecognition?.abort();
     setMode("idle");
     setMenuOpen(false);
@@ -326,6 +613,7 @@ const send = useCallback(async (text: string) => {
         text: "Clear",
         style: "destructive",
         onPress: () => {
+          stopVoicePlayback();
           setChatState((current) => ({
             ...current,
             chats: current.chats.map((chat) =>
@@ -335,6 +623,7 @@ const send = useCallback(async (text: string) => {
             ),
           }));
           setInput("");
+          setAttachments([]);
           setMenuOpen(false);
         },
       },
@@ -351,9 +640,11 @@ const send = useCallback(async (text: string) => {
         text: "Clear all",
         style: "destructive",
         onPress: () => {
+          stopVoicePlayback();
           const chat = createChat();
           setChatState({ chats: [chat], activeChatId: chat.id });
           setInput("");
+          setAttachments([]);
           setSettingsOpen(false);
         },
       },
@@ -404,6 +695,7 @@ const send = useCallback(async (text: string) => {
             };
           });
           if (activeChatId === chatId) {
+            stopVoicePlayback();
             setInput("");
             SpeechRecognition?.abort();
             setMode("idle");
@@ -492,30 +784,30 @@ const send = useCallback(async (text: string) => {
     }
     if (modeRef.current === "thinking") return;
 
-    if (voiceRef.current && playingMessageKey === messageKey) {
-      const currentPlayer = voiceRef.current;
-      voiceRef.current = null;
-      currentPlayer.remove();
-      setPlayingMessageKey(null);
-      setMode((current) => current === "speaking" ? "idle" : current);
+    if (voiceRef.current && voiceMessageKeyRef.current === messageKey) {
+      stopVoicePlayback();
       return;
     }
 
-    const previousPlayer = voiceRef.current;
-    voiceRef.current = null;
-    previousPlayer?.remove();
+    stopVoicePlayback();
 
     try {
       const player = createAudioPlayer({ uri: `${API}/speak?text=${encodeURIComponent(content)}` });
       voiceRef.current = player;
+      voiceMessageKeyRef.current = messageKey;
       setPlayingMessageKey(messageKey);
       setMode("speaking");
 
       const finish = (error?: string) => {
         if (voiceRef.current !== player) return;
         voiceRef.current = null;
+        voiceMessageKeyRef.current = null;
         setPlayingMessageKey(null);
         setMode((current) => current === "speaking" ? "idle" : current);
+        if (error) {
+          player.muted = true;
+          player.pause();
+        }
         player.remove();
         if (error) Alert.alert("Could not play response", error);
       };
@@ -526,15 +818,28 @@ const send = useCallback(async (text: string) => {
       });
       player.play();
     } catch (error) {
-      voiceRef.current?.remove();
-      voiceRef.current = null;
-      setPlayingMessageKey(null);
-      setMode((current) => current === "speaking" ? "idle" : current);
+      stopVoicePlayback();
       Alert.alert(
         "Could not play response",
         error instanceof Error ? error.message : "Please try again."
       );
     }
+  }
+
+  function stopVoicePlayback() {
+    const player = voiceRef.current;
+    voiceRef.current = null;
+    voiceMessageKeyRef.current = null;
+    if (player) player.muted = true;
+    player?.pause();
+    player?.remove();
+    setPlayingMessageKey(null);
+    setMode((current) => current === "speaking" ? "idle" : current);
+  }
+
+  function setVoiceRepliesEnabled(enabled: boolean) {
+    setVoiceOut(enabled);
+    if (!enabled) stopVoicePlayback();
   }
 
   const empty = messages.length === 0;
@@ -766,7 +1071,7 @@ const send = useCallback(async (text: string) => {
                   </View>
                   <Switch
                     value={voiceOut}
-                    onValueChange={setVoiceOut}
+                    onValueChange={setVoiceRepliesEnabled}
                     accessibilityLabel="Voice replies"
                     trackColor={{ false: colors.border, true: "rgba(77,216,236,0.5)" }}
                     thumbColor={voiceOut ? colors.primary : colors.mutedForeground}
@@ -831,6 +1136,106 @@ const send = useCallback(async (text: string) => {
                 </View>
               </ScrollView>
             </SafeAreaView>
+          </Modal>
+
+          <Modal
+            visible={attachmentPickerOpen}
+            transparent
+            animationType="slide"
+            onRequestClose={() => setAttachmentPickerOpen(false)}
+            onDismiss={runPendingAttachmentAction}
+          >
+            <View style={styles.attachmentModal}>
+              <Pressable
+                style={StyleSheet.absoluteFill}
+                onPress={() => setAttachmentPickerOpen(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Close attachment picker"
+              />
+              <View style={[styles.attachmentSheet, { paddingBottom: Math.max(insets.bottom, 12) + 12 }]}>
+                <View style={styles.attachmentSheetHandle} />
+                <View style={styles.attachmentSheetHeader}>
+                  <View>
+                    <Text style={styles.attachmentSheetTitle}>ADD ATTACHMENT</Text>
+                    <Text style={styles.attachmentSheetSubtitle}>Choose what you want JARVIS to scan.</Text>
+                  </View>
+                  <Pressable
+                    onPress={() => setAttachmentPickerOpen(false)}
+                    accessibilityRole="button"
+                    accessibilityLabel="Close attachment picker"
+                    style={styles.attachmentSheetClose}
+                  >
+                    <Svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={colors.mutedForeground} strokeWidth={1.8}>
+                      <Path d="m6 6 12 12M18 6 6 18" />
+                    </Svg>
+                  </Pressable>
+                </View>
+                <View style={styles.attachmentOptions}>
+                  <Pressable
+                    onPress={() => closeAttachmentPicker(() => void pickCamera())}
+                    accessibilityRole="button"
+                    accessibilityLabel="Take a photo"
+                    style={({ pressed }) => [styles.attachmentOption, pressed && styles.attachmentOptionPressed]}
+                  >
+                    <View style={styles.attachmentOptionIcon}>
+                      <Svg width={23} height={23} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+                        <Path d="M14 4h-4L8 6H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-3l-2-2Z" />
+                        <Circle cx="12" cy="13" r="3.5" />
+                      </Svg>
+                    </View>
+                    <View style={styles.attachmentOptionCopy}>
+                      <Text style={styles.attachmentOptionTitle}>Camera</Text>
+                      <Text style={styles.attachmentOptionHint}>Take a new photo</Text>
+                    </View>
+                    <Svg width={17} height={17} viewBox="0 0 24 24" fill="none" stroke={colors.mutedForeground} strokeWidth={1.8}>
+                      <Path d="m9 18 6-6-6-6" />
+                    </Svg>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => closeAttachmentPicker(() => void pickPhotos())}
+                    accessibilityRole="button"
+                    accessibilityLabel="Pick an image"
+                    style={({ pressed }) => [styles.attachmentOption, pressed && styles.attachmentOptionPressed]}
+                  >
+                    <View style={styles.attachmentOptionIcon}>
+                      <Svg width={23} height={23} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+                        <Rect x="3" y="3" width="18" height="18" rx="3" />
+                        <Circle cx="8.5" cy="8.5" r="1.5" />
+                        <Path d="m21 15-5-5L5 21" />
+                      </Svg>
+                    </View>
+                    <View style={styles.attachmentOptionCopy}>
+                      <Text style={styles.attachmentOptionTitle}>Photo library</Text>
+                      <Text style={styles.attachmentOptionHint}>Choose existing images</Text>
+                    </View>
+                    <Svg width={17} height={17} viewBox="0 0 24 24" fill="none" stroke={colors.mutedForeground} strokeWidth={1.8}>
+                      <Path d="m9 18 6-6-6-6" />
+                    </Svg>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => closeAttachmentPicker(() => void pickFiles())}
+                    accessibilityRole="button"
+                    accessibilityLabel="Attach a file"
+                    style={({ pressed }) => [styles.attachmentOption, pressed && styles.attachmentOptionPressed]}
+                  >
+                    <View style={styles.attachmentOptionIcon}>
+                      <Svg width={23} height={23} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+                        <Path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+                        <Path d="M14 2v6h6M8 13h8M8 17h8" />
+                      </Svg>
+                    </View>
+                    <View style={styles.attachmentOptionCopy}>
+                      <Text style={styles.attachmentOptionTitle}>Browse files</Text>
+                      <Text style={styles.attachmentOptionHint}>Attach text, code, or images</Text>
+                    </View>
+                    <Svg width={17} height={17} viewBox="0 0 24 24" fill="none" stroke={colors.mutedForeground} strokeWidth={1.8}>
+                      <Path d="m9 18 6-6-6-6" />
+                    </Svg>
+                  </Pressable>
+                </View>
+                <Text style={styles.attachmentSheetFootnote}>Up to 3 images per message</Text>
+              </View>
+            </View>
           </Modal>
 
           <View style={styles.coreDock}>
@@ -915,6 +1320,21 @@ const send = useCallback(async (text: string) => {
                 <View key={i} style={{ alignItems: "flex-end", marginBottom: 20 }}>
                   <View style={styles.userBubble}>
                     {m.content ? <Text style={styles.userBubbleText}>{m.content}</Text> : null}
+                    {m.attachments?.map((attachment) => (
+                      attachment.kind === "image" ? (
+                        <Image
+                          key={attachment.id}
+                          source={{ uri: attachment.uri }}
+                          style={styles.messageImage}
+                          resizeMode="cover"
+                          accessibilityLabel={`Attached image: ${attachment.name}`}
+                        />
+                      ) : (
+                        <View key={attachment.id} style={styles.messageFile}>
+                          <Text numberOfLines={1} style={styles.messageFileText}>{attachment.name}</Text>
+                        </View>
+                      )
+                    ))}
                   </View>
                   <Text style={styles.userMessageTimestamp}>{formatTimestamp(m.timestamp)}</Text>
                 </View>
@@ -1009,7 +1429,50 @@ const send = useCallback(async (text: string) => {
 
           {/* Input */}
           <View style={styles.inputWrap}>
+            {attachments.length > 0 && (
+              <ScrollView
+                horizontal
+                style={styles.attachmentTray}
+                contentContainerStyle={styles.attachmentTrayContent}
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+              >
+                {attachments.map((attachment) => (
+                  <View key={attachment.id} style={styles.attachmentPreview}>
+                    {attachment.kind === "image" ? (
+                      <Image source={{ uri: attachment.uri }} style={styles.attachmentThumbnail} resizeMode="cover" />
+                    ) : (
+                      <View style={styles.attachmentFileIcon}>
+                        <Text style={styles.attachmentFileIconText}>FILE</Text>
+                      </View>
+                    )}
+                    <Text numberOfLines={1} style={styles.attachmentName}>{attachment.name}</Text>
+                    <Pressable
+                      onPress={() => setAttachments((current) => current.filter((item) => item.id !== attachment.id))}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Remove ${attachment.name}`}
+                      style={styles.attachmentRemove}
+                    >
+                      <Svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke={colors.foreground} strokeWidth={2}>
+                        <Path d="m6 6 12 12M18 6 6 18" />
+                      </Svg>
+                    </Pressable>
+                  </View>
+                ))}
+              </ScrollView>
+            )}
             <View style={[styles.card, styles.inputBar]}>
+              <Pressable
+                onPress={chooseAttachmentSource}
+                disabled={mode === "thinking"}
+                accessibilityRole="button"
+                accessibilityLabel="Add attachment"
+                style={[styles.attachButton, mode === "thinking" && styles.messageActionDisabled]}
+              >
+                <Svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.9} strokeLinecap="round">
+                  <Path d="M12 5v14M5 12h14" />
+                </Svg>
+              </Pressable>
               <TextInput
                 ref={inputRef}
                 value={input}
@@ -1023,7 +1486,7 @@ const send = useCallback(async (text: string) => {
                 accessibilityLabel="Message Jarvis"
                 style={styles.input}
               />
-              {(input.trim() && mode !== "listening") ? (
+              {((input.trim() || attachments.length > 0) && mode !== "listening") ? (
                 <Pressable
                   onPress={() => send(input)}
                   disabled={mode === "thinking"}
@@ -1242,6 +1705,9 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 8, borderTopRightRadius: 8, borderBottomLeftRadius: 8, borderBottomRightRadius: 0, overflow: "hidden",
   },
   userBubbleText: { fontFamily: fonts.sans, fontSize: 14, color: colors.foreground },
+  messageImage: { width: 180, height: 140, borderRadius: 6, backgroundColor: colors.card },
+  messageFile: { maxWidth: 220, paddingHorizontal: 9, paddingVertical: 7, borderRadius: 5, backgroundColor: "rgba(77,216,236,0.08)" },
+  messageFileText: { fontFamily: fonts.mono, fontSize: 10, color: colors.primary },
   assistant: { borderLeftWidth: 1, borderLeftColor: "rgba(77,216,236,0.5)", paddingLeft: 14, marginBottom: 20 },
   assistantText: { fontFamily: fonts.sans, fontSize: 14.5, lineHeight: 22, color: "rgba(230,238,242,0.9)", marginTop: 4 },
   assistantFooter: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 6, minHeight: 28 },
@@ -1253,7 +1719,44 @@ const styles = StyleSheet.create({
   messageTimestamp: { flexShrink: 1, fontFamily: fonts.mono, fontSize: 8, letterSpacing: 0.4, color: colors.mutedForeground },
   userMessageTimestamp: { marginTop: 5, fontFamily: fonts.mono, fontSize: 9, letterSpacing: 0.5, color: colors.mutedForeground },
   inputWrap: { paddingHorizontal: 16, paddingBottom: 12, paddingTop: 8 },
+  attachmentTray: { maxHeight: 76, marginBottom: 8 },
+  attachmentTrayContent: { flexDirection: "row", alignItems: "center", gap: 8 },
+  attachmentPreview: {
+    width: 140, height: 64, flexDirection: "row", alignItems: "center", gap: 7,
+    paddingHorizontal: 6, paddingVertical: 5, backgroundColor: colors.card,
+    borderWidth: 1, borderColor: colors.border, borderRadius: 7,
+  },
+  attachmentThumbnail: { width: 48, height: 48, borderRadius: 4, backgroundColor: colors.background },
+  attachmentFileIcon: { width: 42, height: 42, alignItems: "center", justifyContent: "center", borderRadius: 4, backgroundColor: "rgba(77,216,236,0.1)" },
+  attachmentFileIconText: { fontFamily: fonts.mono, fontSize: 8, letterSpacing: 0.6, color: colors.primary },
+  attachmentName: { flex: 1, fontFamily: fonts.sans, fontSize: 10, color: colors.foreground },
+  attachmentRemove: { position: "absolute", right: 2, top: 2, width: 20, height: 20, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: "rgba(10,14,19,0.8)" },
+  attachmentModal: { flex: 1, justifyContent: "flex-end", backgroundColor: "rgba(0,0,0,0.42)" },
+  attachmentSheet: {
+    paddingHorizontal: 20, paddingTop: 12, backgroundColor: colors.background,
+    borderTopWidth: 1, borderTopColor: colors.border, borderTopLeftRadius: 20, borderTopRightRadius: 20,
+  },
+  attachmentSheetHandle: { alignSelf: "center", width: 38, height: 4, borderRadius: 2, backgroundColor: colors.border },
+  attachmentSheetHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 20 },
+  attachmentSheetTitle: { fontFamily: fonts.mono, fontSize: 10, letterSpacing: 1.8, color: colors.primary },
+  attachmentSheetSubtitle: { marginTop: 5, fontFamily: fonts.sans, fontSize: 12, color: colors.mutedForeground },
+  attachmentSheetClose: { width: 36, height: 36, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: colors.border, borderRadius: 18 },
+  attachmentOptions: { gap: 8, marginTop: 20 },
+  attachmentOption: {
+    minHeight: 68, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 12,
+    backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, borderRadius: 10,
+  },
+  attachmentOptionPressed: { backgroundColor: "rgba(77,216,236,0.1)", borderColor: "rgba(77,216,236,0.6)" },
+  attachmentOptionIcon: { width: 42, height: 42, alignItems: "center", justifyContent: "center", borderRadius: 12, backgroundColor: "rgba(77,216,236,0.1)" },
+  attachmentOptionCopy: { flex: 1 },
+  attachmentOptionTitle: { fontFamily: fonts.sans, fontSize: 13, color: colors.foreground },
+  attachmentOptionHint: { marginTop: 3, fontFamily: fonts.sans, fontSize: 10, color: colors.mutedForeground },
+  attachmentSheetFootnote: { marginTop: 16, fontFamily: fonts.mono, fontSize: 8, letterSpacing: 0.7, textAlign: "center", color: colors.mutedForeground },
   inputBar: { flexDirection: "row", alignItems: "center", borderRadius: 999, padding: 6, gap: 8 },
+  attachButton: {
+    width: 40, height: 40, alignItems: "center", justifyContent: "center", borderRadius: 20,
+    backgroundColor: "rgba(77,216,236,0.08)",
+  },
   input: {
     flex: 1,
     fontSize: 16,
