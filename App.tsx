@@ -11,9 +11,10 @@ import * as SplashScreen from "expo-splash-screen";
 import { ChakraPetch_600SemiBold } from "@expo-google-fonts/chakra-petch";
 import { IBMPlexSans_400Regular } from "@expo-google-fonts/ibm-plex-sans";
 import { IBMPlexMono_400Regular } from "@expo-google-fonts/ibm-plex-mono";
-import Svg, { Circle, Path, Rect } from "react-native-svg";
+import Svg, { Circle, G, Path, Rect } from "react-native-svg";
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
+import * as Clipboard from "expo-clipboard";
 import { createAudioPlayer } from "expo-audio";
 import * as FileSystem from "expo-file-system/legacy";
 import { fetch } from "expo/fetch";
@@ -23,7 +24,13 @@ import { Core, Mode } from "./src/Core";
 import { colors, fonts } from "./src/theme";
 import { LoadingScreen } from "./src/LoadingScreen";
 
-type Msg = { role: "user" | "assistant"; content: string; timestamp: number; attachments?: Attachment[] };
+type Msg = {
+  role: "user" | "assistant";
+  content: string;
+  timestamp: number;
+  attachments?: Attachment[];
+  feedback?: "like" | "dislike";
+};
 type Attachment = { id: string; uri: string; name: string; kind: "image" | "file"; mimeType?: string };
 type AttachmentAction = "camera" | "photos" | "files";
 type Chat = { id: string; title: string; createdAt: number; updatedAt: number; messages: Msg[] };
@@ -177,12 +184,14 @@ function Jarvis() {
   const [mode, setMode] = useState<Mode>("idle");
   const [voiceOut, setVoiceOut] = useState(true);
   const [speechInput, setSpeechInput] = useState(true);
+  const [playingMessageKey, setPlayingMessageKey] = useState<string | null>(null);
+  const [copiedMessageKey, setCopiedMessageKey] = useState<string | null>(null);
   const scrollRef = useRef<ScrollViewInstance | null>(null);
   const inputRef = useRef<React.ElementRef<typeof TextInput>>(null);
   const finalText = useRef("");
   const modeRef = useRef<Mode>("idle");
   modeRef.current = mode;
-  const voiceRef = useRef<string | undefined>(undefined);
+  const voiceRef = useRef<ReturnType<typeof createAudioPlayer> | null>(null);
   const clock = useClock();
 
   const speechStarting = useRef(false);
@@ -209,6 +218,10 @@ function Jarvis() {
     };
   }, []);
 
+  useEffect(() => () => {
+    voiceRef.current?.remove();
+  }, []);
+
 const send = useCallback(async (text: string, sentAttachments: Attachment[] = attachments) => {
   const q = text.trim();
   if ((!q && sentAttachments.length === 0) || modeRef.current === "thinking") return;
@@ -218,8 +231,10 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
     ? getChatTitle(q, sentAttachments)
     : activeChat?.title;
 
+  let assistantTimestamp = Date.now();
   const setAssistant = (content: string) => {
     const timestamp = Date.now();
+    assistantTimestamp = timestamp;
     setChatState((current) => ({
       ...current,
       chats: current.chats.map((chat) =>
@@ -239,6 +254,9 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
   setInput("");
   setAttachments([]);
   setAttachmentMenuOpen(false);
+  voiceRef.current?.remove();
+  voiceRef.current = null;
+  setPlayingMessageKey(null);
   setMode("thinking");
 
   let reply = "";
@@ -314,13 +332,28 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
     setMode("speaking");
     try {
       const player = createAudioPlayer({ uri: `${API}/speak?text=${encodeURIComponent(reply)}` });
+      voiceRef.current = player;
+      setPlayingMessageKey(`${chatId}:${assistantTimestamp}`);
       player.addListener("playbackStatusUpdate", (st) => {
-        if (st.didJustFinish) { setMode("idle"); player.remove(); }
+        if (voiceRef.current !== player) return;
+        if (st.error || st.didJustFinish) {
+          voiceRef.current = null;
+          setPlayingMessageKey(null);
+          setMode((current) => current === "speaking" ? "idle" : current);
+          player.remove();
+          if (st.error) Alert.alert("Could not play response", st.error);
+        }
       });
       player.play();
       return;
-    } catch {
-      // fall through to idle
+    } catch (error) {
+      voiceRef.current?.remove();
+      voiceRef.current = null;
+      setPlayingMessageKey(null);
+      Alert.alert(
+        "Could not play response",
+        error instanceof Error ? error.message : "Please try again."
+      );
     }
   } else if (voiceOut && !API) {
     setMode("speaking"); // visual only without a server
@@ -574,6 +607,84 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
       );
     } finally {
       speechStarting.current = false;
+    }
+  }
+
+  function toggleFeedback(timestamp: number, feedback: "like" | "dislike") {
+    setChatState((current) => ({
+      ...current,
+      chats: current.chats.map((chat) => chat.id !== activeChatId ? chat : {
+        ...chat,
+        messages: chat.messages.map((message) =>
+          message.role === "assistant" && message.timestamp === timestamp
+            ? { ...message, feedback: message.feedback === feedback ? undefined : feedback }
+            : message
+        ),
+      }),
+    }));
+  }
+
+  async function copyAssistantResponse(messageKey: string, content: string) {
+    try {
+      await Clipboard.setStringAsync(content);
+      setCopiedMessageKey(messageKey);
+    } catch (error) {
+      Alert.alert(
+        "Could not copy response",
+        error instanceof Error ? error.message : "Please try again."
+      );
+    }
+  }
+
+  function playAssistantResponse(messageKey: string, content: string) {
+    if (!API) {
+      Alert.alert("Voice replay unavailable", "Configure the voice server to replay responses aloud.");
+      return;
+    }
+    if (modeRef.current === "thinking") return;
+
+    if (voiceRef.current && playingMessageKey === messageKey) {
+      const currentPlayer = voiceRef.current;
+      voiceRef.current = null;
+      currentPlayer.remove();
+      setPlayingMessageKey(null);
+      setMode((current) => current === "speaking" ? "idle" : current);
+      return;
+    }
+
+    const previousPlayer = voiceRef.current;
+    voiceRef.current = null;
+    previousPlayer?.remove();
+
+    try {
+      const player = createAudioPlayer({ uri: `${API}/speak?text=${encodeURIComponent(content)}` });
+      voiceRef.current = player;
+      setPlayingMessageKey(messageKey);
+      setMode("speaking");
+
+      const finish = (error?: string) => {
+        if (voiceRef.current !== player) return;
+        voiceRef.current = null;
+        setPlayingMessageKey(null);
+        setMode((current) => current === "speaking" ? "idle" : current);
+        player.remove();
+        if (error) Alert.alert("Could not play response", error);
+      };
+
+      player.addListener("playbackStatusUpdate", (status) => {
+        if (status.error) finish(status.error);
+        else if (status.didJustFinish) finish();
+      });
+      player.play();
+    } catch (error) {
+      voiceRef.current?.remove();
+      voiceRef.current = null;
+      setPlayingMessageKey(null);
+      setMode((current) => current === "speaking" ? "idle" : current);
+      Alert.alert(
+        "Could not play response",
+        error instanceof Error ? error.message : "Please try again."
+      );
     }
   }
 
@@ -873,23 +984,38 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
             </SafeAreaView>
           </Modal>
 
+          <View style={styles.coreDock}>
+            <Core mode={mode} small={false} onTap={toggleListen} />
+          </View>
+
           {/* Conversation */}
           <ScrollView
             ref={scrollRef}
-            style={{ flex: 1, marginTop: 16 }}
+            style={{ flex: 1, marginTop: 8 }}
             contentContainerStyle={{ flexGrow: 1, paddingHorizontal: 20, paddingBottom: 16 }}
             onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
             keyboardShouldPersistTaps="handled"
           >
-            <View style={{ alignItems: "center", paddingTop: empty ? 56 : 16 }}>
-              <Core mode={mode} small={!empty} onTap={toggleListen} />
-            </View>
             {empty && (
               <View style={styles.homeContent}>
                 <View style={styles.homeWelcome}>
-                  <Text style={styles.homeEyebrow}>{greeting.toUpperCase()}  /  J.A.R.V.I.S</Text>
+                  <View pointerEvents="none" style={styles.homeWelcomeOrb} />
+                  <View pointerEvents="none" style={styles.homeWelcomeOrbCore} />
+                  <View style={styles.homeWelcomeHeader}>
+                    <Text numberOfLines={1} style={[styles.homeEyebrow, styles.homeWelcomeGreeting]}>
+                      {greeting.toUpperCase()}  /  J.A.R.V.I.S
+                    </Text>
+                    <View style={styles.homeWelcomeSignal}>
+                      <Pulse color={colors.primary} />
+                      <Text style={styles.homeWelcomeSignalText}>READY</Text>
+                    </View>
+                  </View>
                   <Text style={styles.homeTitle}>At your service, sir.</Text>
                   <Text style={styles.homeSubtitle}>Give me a mission. I'll handle the details.</Text>
+                  <View style={styles.homeWelcomeFooter}>
+                    <View style={styles.homeWelcomeRule} />
+                    <Text style={styles.homeWelcomePrompt}>AWAITING YOUR NEXT MOVE</Text>
+                  </View>
                 </View>
 
                 <View style={styles.homeStatus}>
@@ -959,7 +1085,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                       </View>
                     ))}
                   </View>
-                  <Text style={styles.messageTimestamp}>{formatTimestamp(m.timestamp)}</Text>
+                  <Text style={styles.userMessageTimestamp}>{formatTimestamp(m.timestamp)}</Text>
                 </View>
               ) : (
                 <View key={i} style={styles.assistant}>
@@ -969,7 +1095,82 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                   ) : (
                     <Text style={[styles.mono, { marginTop: 4, textTransform: "none", letterSpacing: 0 }]}>Analyzing_</Text>
                   )}
-                  <Text style={styles.messageTimestamp}>{formatTimestamp(m.timestamp)}</Text>
+                  <View style={styles.assistantFooter}>
+                    <Text numberOfLines={1} style={styles.messageTimestamp}>{formatTimestamp(m.timestamp)}</Text>
+                    {m.content && !(mode === "thinking" && i === messages.length - 1) && (
+                      <View style={styles.messageActions}>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={m.feedback === "like" ? "Remove positive feedback" : "Like response"}
+                          accessibilityState={{ selected: m.feedback === "like" }}
+                          onPress={() => toggleFeedback(m.timestamp, "like")}
+                          style={[styles.messageActionButton, m.feedback === "like" && styles.messageActionSelected]}
+                        >
+                          <Svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke={m.feedback === "like" ? colors.primary : colors.mutedForeground} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+                            <Path d="M7 10v11M7 10h10.5a2 2 0 0 1 2 2l-1.4 7a2.5 2.5 0 0 1-2.5 2H7M11 10l1-6a2 2 0 0 1 2 2v4" />
+                            <Rect x={3} y={10} width={4} height={11} rx={1} />
+                          </Svg>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={m.feedback === "dislike" ? "Remove negative feedback" : "Dislike response"}
+                          accessibilityState={{ selected: m.feedback === "dislike" }}
+                          onPress={() => toggleFeedback(m.timestamp, "dislike")}
+                          style={[styles.messageActionButton, m.feedback === "dislike" && styles.messageActionDislikeSelected]}
+                        >
+                          <Svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke={m.feedback === "dislike" ? "#FF8A8A" : colors.mutedForeground} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+                            <G transform="rotate(180 12 12)">
+                              <Path d="M7 10v11M7 10h10.5a2 2 0 0 1 2 2l-1.4 7a2.5 2.5 0 0 1-2.5 2H7M11 10l1-6a2 2 0 0 1 2 2v4" />
+                              <Rect x={3} y={10} width={4} height={11} rx={1} />
+                            </G>
+                          </Svg>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={copiedMessageKey === `${activeChatId}:${m.timestamp}` ? "Response copied" : "Copy response"}
+                          onPress={() => void copyAssistantResponse(`${activeChatId}:${m.timestamp}`, m.content)}
+                          style={[
+                            styles.messageActionButton,
+                            copiedMessageKey === `${activeChatId}:${m.timestamp}` && styles.messageActionSelected,
+                          ]}
+                        >
+                          <Svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke={copiedMessageKey === `${activeChatId}:${m.timestamp}` ? colors.primary : colors.mutedForeground} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+                            {copiedMessageKey === `${activeChatId}:${m.timestamp}` ? (
+                              <Path d="m5 12 4 4L19 6" />
+                            ) : (
+                              <>
+                                <Rect x={8} y={8} width={12} height={13} rx={2} />
+                                <Path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h3" />
+                              </>
+                            )}
+                          </Svg>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={playingMessageKey === `${activeChatId}:${m.timestamp}` ? "Stop voice playback" : "Replay response aloud"}
+                          accessibilityState={{ disabled: mode === "thinking" }}
+                          disabled={mode === "thinking"}
+                          onPress={() => playAssistantResponse(`${activeChatId}:${m.timestamp}`, m.content)}
+                          style={[
+                            styles.messageActionButton,
+                            playingMessageKey === `${activeChatId}:${m.timestamp}` && styles.messageActionSelected,
+                            mode === "thinking" && styles.messageActionDisabled,
+                          ]}
+                        >
+                          <Svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke={playingMessageKey === `${activeChatId}:${m.timestamp}` ? colors.primary : colors.mutedForeground} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+                            {playingMessageKey === `${activeChatId}:${m.timestamp}` ? (
+                              <Rect x={8} y={8} width={8} height={8} rx={1} fill={colors.primary} stroke="none" />
+                            ) : (
+                              <>
+                                <Path d="M4 10v4h3l5 4V6l-5 4H4z" />
+                                <Path d="M16 9a5 5 0 0 1 0 6M18.5 6.5a9 9 0 0 1 0 11" />
+                              </>
+                            )}
+                          </Svg>
+                        </Pressable>
+                      </View>
+                    )}
+                  </View>
                 </View>
               )
             )}
@@ -1199,12 +1400,28 @@ const styles = StyleSheet.create({
   statusText: { fontFamily: fonts.mono, fontSize: 8, letterSpacing: 1.2, color: colors.mutedForeground },
   homeContent: { paddingHorizontal: 4, paddingTop: 24, paddingBottom: 24 },
   homeWelcome: {
-    paddingHorizontal: 14, paddingVertical: 15, backgroundColor: "rgba(10,18,24,0.82)",
-    borderWidth: 1, borderLeftWidth: 2, borderColor: colors.border, borderLeftColor: colors.primary, borderRadius: 8,
+    position: "relative", overflow: "hidden", paddingHorizontal: 14, paddingVertical: 15,
+    backgroundColor: "rgba(10,18,24,0.9)", borderWidth: 1, borderLeftWidth: 2,
+    borderColor: colors.border, borderLeftColor: colors.primary, borderRadius: 9,
   },
+  homeWelcomeOrb: {
+    position: "absolute", right: -42, top: -50, width: 138, height: 138, borderRadius: 69,
+    borderWidth: 1, borderColor: "rgba(77,216,236,0.12)",
+  },
+  homeWelcomeOrbCore: {
+    position: "absolute", right: -8, top: 24, width: 68, height: 68, borderRadius: 34,
+    borderWidth: 1, borderColor: "rgba(77,216,236,0.08)",
+  },
+  homeWelcomeHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  homeWelcomeGreeting: { flex: 1 },
+  homeWelcomeSignal: { flexDirection: "row", alignItems: "center", gap: 5 },
+  homeWelcomeSignalText: { fontFamily: fonts.mono, fontSize: 7, letterSpacing: 1, color: colors.primary },
   homeEyebrow: { fontFamily: fonts.mono, fontSize: 8, letterSpacing: 1.6, color: colors.primary },
   homeTitle: { marginTop: 10, fontFamily: fonts.display, fontSize: 24, letterSpacing: 0.4, color: colors.foreground },
   homeSubtitle: { marginTop: 5, fontFamily: fonts.sans, fontSize: 12, lineHeight: 17, color: colors.mutedForeground },
+  homeWelcomeFooter: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 15 },
+  homeWelcomeRule: { width: 24, height: 1, backgroundColor: colors.primary },
+  homeWelcomePrompt: { fontFamily: fonts.mono, fontSize: 7, letterSpacing: 1.4, color: colors.mutedForeground },
   homeStatus: {
     minHeight: 42, flexDirection: "row", alignItems: "center", justifyContent: "space-evenly", gap: 8,
     marginTop: 20, paddingHorizontal: 10, backgroundColor: "rgba(10,18,24,0.76)",
@@ -1226,6 +1443,7 @@ const styles = StyleSheet.create({
   homeActionTitle: { marginTop: 14, fontFamily: fonts.sans, fontSize: 14, color: colors.foreground },
   homeActionDetail: { marginTop: 4, fontFamily: fonts.sans, fontSize: 10, lineHeight: 14, color: colors.mutedForeground },
   homeFootnote: { marginTop: 17, fontFamily: fonts.mono, fontSize: 7, letterSpacing: 1.6, color: colors.mutedForeground, textAlign: "center" },
+  coreDock: { alignItems: "center", paddingTop: 8 },
   settingsPage: { flex: 1, backgroundColor: colors.background },
   settingsHeader: {
     flexDirection: "row", alignItems: "center", justifyContent: "space-between",
@@ -1263,7 +1481,14 @@ const styles = StyleSheet.create({
   sentAttachmentName: { flexShrink: 1, fontFamily: fonts.sans, fontSize: 11, color: colors.foreground },
   assistant: { borderLeftWidth: 1, borderLeftColor: "rgba(77,216,236,0.5)", paddingLeft: 14, marginBottom: 20 },
   assistantText: { fontFamily: fonts.sans, fontSize: 14.5, lineHeight: 22, color: "rgba(230,238,242,0.9)", marginTop: 4 },
-  messageTimestamp: { marginTop: 5, fontFamily: fonts.mono, fontSize: 9, letterSpacing: 0.5, color: colors.mutedForeground },
+  assistantFooter: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 6, minHeight: 28 },
+  messageActions: { flexDirection: "row", alignItems: "center", gap: 2 },
+  messageActionButton: { width: 28, height: 28, alignItems: "center", justifyContent: "center", borderRadius: 6 },
+  messageActionSelected: { backgroundColor: "rgba(77,216,236,0.1)" },
+  messageActionDislikeSelected: { backgroundColor: "rgba(255,138,138,0.1)" },
+  messageActionDisabled: { opacity: 0.35 },
+  messageTimestamp: { flexShrink: 1, fontFamily: fonts.mono, fontSize: 8, letterSpacing: 0.4, color: colors.mutedForeground },
+  userMessageTimestamp: { marginTop: 5, fontFamily: fonts.mono, fontSize: 9, letterSpacing: 0.5, color: colors.mutedForeground },
   inputWrap: { paddingHorizontal: 16, paddingBottom: 12, paddingTop: 8 },
   inputBar: { flexDirection: "row", alignItems: "center", borderRadius: 999, padding: 6, gap: 8 },
   input: {
