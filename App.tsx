@@ -63,6 +63,36 @@ const STATUS: Record<Mode, string> = {
   speaking: "Responding",
 };
 
+const HOME_ACTIONS = [
+  {
+    type: "prompt",
+    code: "STRATEGY",
+    title: "Daily briefing",
+    detail: "Set priorities and map out the day.",
+    prompt: "Help me plan my day. Ask what I need to get done and how much time I have.",
+  },
+  {
+    type: "prompt",
+    code: "COMMS",
+    title: "Compose a message",
+    detail: "Find the right words and tone.",
+    prompt: "Help me draft a polished message. Ask who it is for and what I need to say.",
+  },
+  {
+    type: "prompt",
+    code: "KNOWLEDGE",
+    title: "Decode a topic",
+    detail: "Clear answers, without the jargon.",
+    prompt: "Teach me a topic clearly and simply. Ask what I would like to understand.",
+  },
+  {
+    type: "attachment",
+    code: "SCANNER",
+    title: "Inspect a file",
+    detail: "Pull useful insight from a document or image.",
+  },
+] as const;
+
 const API = process.env.EXPO_PUBLIC_TTS_URL; // one server handles /chat and /speak
 
 void SplashScreen.preventAutoHideAsync();
@@ -550,6 +580,9 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
   const empty = messages.length === 0;
   const hh = clock ? clock.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) : "--:--";
   const ss = clock ? String(clock.getSeconds()).padStart(2, "0") : "--";
+  const greeting = clock
+    ? clock.getHours() < 12 ? "Good morning, sir." : clock.getHours() < 18 ? "Good afternoon, sir." : "Good evening, sir."
+    : "Welcome.";
 
   return (
     <View style={styles.root}>
@@ -851,6 +884,63 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
             <View style={{ alignItems: "center", paddingTop: empty ? 56 : 16 }}>
               <Core mode={mode} small={!empty} onTap={toggleListen} />
             </View>
+            {empty && (
+              <View style={styles.homeContent}>
+                <View style={styles.homeWelcome}>
+                  <Text style={styles.homeEyebrow}>{greeting.toUpperCase()}  /  J.A.R.V.I.S</Text>
+                  <Text style={styles.homeTitle}>At your service, sir.</Text>
+                  <Text style={styles.homeSubtitle}>Give me a mission. I'll handle the details.</Text>
+                </View>
+
+                <View style={styles.homeStatus}>
+                  <View style={styles.homeStatusItem}>
+                    <Pulse color={API ? colors.primary : colors.warn} />
+                    <Text style={styles.homeStatusLabel}>{API ? "AI LINK CONFIGURED" : "DEMO RESPONSES"}</Text>
+                  </View>
+                  <View style={styles.homeStatusDivider} />
+                  <View style={styles.homeStatusItem}>
+                    <Pulse color={voiceOut ? colors.primary : colors.mutedForeground} />
+                    <Text style={styles.homeStatusLabel}>VOICE {voiceOut ? "ENABLED" : "MUTED"}</Text>
+                  </View>
+                </View>
+
+                <View style={styles.homeActionsHeader}>
+                  <Text style={styles.homeSectionTitle}>A few places to start</Text>
+                </View>
+                <View style={styles.homeActions}>
+                  {HOME_ACTIONS.map((action) => (
+                    <Pressable
+                      key={action.code}
+                      onPress={() => {
+                        if (action.type === "attachment") {
+                          setAttachmentMenuOpen(true);
+                        } else {
+                          void send(action.prompt);
+                        }
+                      }}
+                      disabled={mode === "thinking"}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${action.title}. ${action.detail}`}
+                      style={({ pressed }) => [
+                        styles.homeAction,
+                        pressed && styles.homeActionPressed,
+                        mode === "thinking" && styles.menuItemDisabled,
+                      ]}
+                    >
+                      <View style={styles.homeActionTop}>
+                        <Text style={styles.homeActionCode}>{action.code}</Text>
+                        <Svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.6}>
+                          <Path d="M7 17 17 7M8 7h9v9" />
+                        </Svg>
+                      </View>
+                      <Text style={styles.homeActionTitle}>{action.title}</Text>
+                      <Text style={styles.homeActionDetail}>{action.detail}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+                <Text style={styles.homeFootnote}>TAP THE CORE TO SPEAK  /  DRAG TO ORIENT</Text>
+              </View>
+            )}
             {messages.map((m, i) =>
               m.role === "user" ? (
                 <View key={i} style={{ alignItems: "flex-end", marginBottom: 20 }}>
@@ -1107,6 +1197,35 @@ const styles = StyleSheet.create({
   statusRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   statusItem: { flexDirection: "row", alignItems: "center", gap: 7 },
   statusText: { fontFamily: fonts.mono, fontSize: 8, letterSpacing: 1.2, color: colors.mutedForeground },
+  homeContent: { paddingHorizontal: 4, paddingTop: 24, paddingBottom: 24 },
+  homeWelcome: {
+    paddingHorizontal: 14, paddingVertical: 15, backgroundColor: "rgba(10,18,24,0.82)",
+    borderWidth: 1, borderLeftWidth: 2, borderColor: colors.border, borderLeftColor: colors.primary, borderRadius: 8,
+  },
+  homeEyebrow: { fontFamily: fonts.mono, fontSize: 8, letterSpacing: 1.6, color: colors.primary },
+  homeTitle: { marginTop: 10, fontFamily: fonts.display, fontSize: 24, letterSpacing: 0.4, color: colors.foreground },
+  homeSubtitle: { marginTop: 5, fontFamily: fonts.sans, fontSize: 12, lineHeight: 17, color: colors.mutedForeground },
+  homeStatus: {
+    minHeight: 42, flexDirection: "row", alignItems: "center", justifyContent: "space-evenly", gap: 8,
+    marginTop: 20, paddingHorizontal: 10, backgroundColor: "rgba(10,18,24,0.76)",
+    borderWidth: 1, borderColor: colors.border, borderRadius: 7,
+  },
+  homeStatusItem: { flexDirection: "row", alignItems: "center", gap: 7 },
+  homeStatusLabel: { fontFamily: fonts.mono, fontSize: 7, letterSpacing: 0.9, color: colors.mutedForeground },
+  homeStatusDivider: { width: 1, height: 15, backgroundColor: colors.border },
+  homeActionsHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 25 },
+  homeSectionTitle: { fontFamily: fonts.sans, fontSize: 14, color: colors.foreground },
+  homeActions: { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", rowGap: 10, marginTop: 11 },
+  homeAction: {
+    width: "48%", minHeight: 112, padding: 12, backgroundColor: "rgba(12,21,28,0.86)",
+    borderWidth: 1, borderColor: colors.border, borderRadius: 8,
+  },
+  homeActionPressed: { backgroundColor: "rgba(77,216,236,0.12)", borderColor: "rgba(77,216,236,0.6)" },
+  homeActionTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  homeActionCode: { fontFamily: fonts.mono, fontSize: 7, letterSpacing: 1, color: colors.primary },
+  homeActionTitle: { marginTop: 14, fontFamily: fonts.sans, fontSize: 14, color: colors.foreground },
+  homeActionDetail: { marginTop: 4, fontFamily: fonts.sans, fontSize: 10, lineHeight: 14, color: colors.mutedForeground },
+  homeFootnote: { marginTop: 17, fontFamily: fonts.mono, fontSize: 7, letterSpacing: 1.6, color: colors.mutedForeground, textAlign: "center" },
   settingsPage: { flex: 1, backgroundColor: colors.background },
   settingsHeader: {
     flexDirection: "row", alignItems: "center", justifyContent: "space-between",
