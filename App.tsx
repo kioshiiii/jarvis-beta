@@ -13,8 +13,6 @@ import { IBMPlexSans_400Regular } from "@expo-google-fonts/ibm-plex-sans";
 import { IBMPlexMono_400Regular } from "@expo-google-fonts/ibm-plex-mono";
 import Svg, { Circle, G, Path, Rect } from "react-native-svg";
 import * as Clipboard from "expo-clipboard";
-import * as DocumentPicker from "expo-document-picker";
-import * as FileSystem from "expo-file-system/legacy";
 import * as ImagePicker from "expo-image-picker";
 import { createAudioPlayer } from "expo-audio";
 import { fetch } from "expo/fetch";
@@ -110,13 +108,6 @@ const MAX_ATTACHMENTS = 4;
 const MAX_IMAGES = 3;
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
-const MAX_TEXT_FILE_BYTES = 512 * 1024;
-const MAX_TEXT_CONTENT_LENGTH = 20_000;
-const TEXT_FILE_EXTENSIONS = new Set([
-  "txt", "md", "csv", "json", "xml", "html", "htm", "log", "yaml", "yml",
-  "ts", "tsx", "js", "jsx", "py", "css", "sql", "java", "go", "rs", "sh", "ps1",
-]);
-
 void SplashScreen.preventAutoHideAsync();
 
 type SpeechRecognitionModule = {
@@ -271,104 +262,6 @@ function Jarvis() {
       if (!result.canceled) addPickedImages(result.assets);
     } catch (error) {
       Alert.alert("Could not open camera", error instanceof Error ? error.message : "Please try again.");
-    }
-  }
-
-  async function pickFiles() {
-    const remaining = MAX_ATTACHMENTS - attachments.length;
-    if (remaining <= 0) {
-      Alert.alert("Attachment limit", `You can attach up to ${MAX_ATTACHMENTS} items per message.`);
-      return;
-    }
-    try {
-      const result = await DocumentPicker.getDocumentAsync({
-        type: "*/*",
-        multiple: true,
-        copyToCacheDirectory: true,
-      });
-      if (result.canceled) return;
-
-      const selected: Attachment[] = [];
-      const issues: string[] = [];
-      let imageBytes = attachments.reduce((total, item) => total + (item.base64?.length ?? 0) * 0.75, 0);
-      for (let index = 0; index < result.assets.length; index += 1) {
-        const asset = result.assets[index];
-        if (selected.length >= remaining) {
-          issues.push(`Only ${remaining} additional item(s) fit in this message.`);
-          break;
-        }
-
-        try {
-          const extension = asset.name.split(".").pop()?.toLowerCase() ?? "";
-          const rawMimeType = asset.mimeType?.toLowerCase() ?? "";
-          const mimeType = rawMimeType === "image/jpg"
-            ? "image/jpeg"
-            : rawMimeType === "image/x-png" ? "image/png" : rawMimeType;
-          const isImage = mimeType.startsWith("image/") || ["jpg", "jpeg", "png", "webp", "gif"].includes(extension);
-          const size = asset.size;
-
-          if (isImage) {
-            const imageCount = attachments.filter((item) => item.kind === "image").length +
-              selected.filter((item) => item.kind === "image").length;
-            if (imageCount >= MAX_IMAGES) {
-              issues.push(`${asset.name}: you can attach up to ${MAX_IMAGES} images per message.`);
-              continue;
-            }
-            const imageType = mimeType.startsWith("image/") ? mimeType : `image/${extension === "jpg" ? "jpeg" : extension}`;
-            if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(imageType)) {
-              issues.push(`${asset.name}: use a JPEG, PNG, WebP, or GIF image.`);
-              continue;
-            }
-            if (size !== undefined && size > MAX_ATTACHMENT_BYTES) {
-              issues.push(`${asset.name}: images must be under 5 MB.`);
-              continue;
-            }
-            const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: "base64" });
-            const actualSize = size ?? base64.length * 0.75;
-            if (actualSize > MAX_ATTACHMENT_BYTES || imageBytes + actualSize > MAX_TOTAL_IMAGE_BYTES) {
-              issues.push(`${asset.name}: image size limit exceeded.`);
-              continue;
-            }
-            imageBytes += actualSize;
-            selected.push({
-              id: createAttachmentId(),
-              name: asset.name,
-              mimeType: imageType,
-              uri: asset.uri,
-              size: actualSize,
-              kind: "image",
-              base64,
-            });
-            continue;
-          }
-
-          if (!TEXT_FILE_EXTENSIONS.has(extension)) {
-            issues.push(`${asset.name}: only text/code files and common image formats can be scanned.`);
-            continue;
-          }
-          if (size !== undefined && size > MAX_TEXT_FILE_BYTES) {
-            issues.push(`${asset.name}: text files must be under 512 KB.`);
-            continue;
-          }
-          const text = await FileSystem.readAsStringAsync(asset.uri);
-          selected.push({
-            id: createAttachmentId(),
-            name: asset.name,
-            mimeType: mimeType || "text/plain",
-            uri: asset.uri,
-            size,
-            kind: "text",
-            text: text.slice(0, MAX_TEXT_CONTENT_LENGTH),
-          });
-        } catch (error) {
-          issues.push(`${asset.name}: ${error instanceof Error ? error.message : "Could not read this file."}`);
-        }
-      }
-
-      setAttachments((current) => [...current, ...selected].slice(0, MAX_ATTACHMENTS));
-      if (issues.length) Alert.alert("Some files were skipped", issues.join("\n"));
-    } catch (error) {
-      Alert.alert("Could not read files", error instanceof Error ? error.message : "Please try again.");
     }
   }
 
@@ -1207,26 +1100,6 @@ const send = useCallback(async (text: string, selectedAttachments = attachments)
                     <View style={styles.attachmentOptionCopy}>
                       <Text style={styles.attachmentOptionTitle}>Photo library</Text>
                       <Text style={styles.attachmentOptionHint}>Choose existing images</Text>
-                    </View>
-                    <Svg width={17} height={17} viewBox="0 0 24 24" fill="none" stroke={colors.mutedForeground} strokeWidth={1.8}>
-                      <Path d="m9 18 6-6-6-6" />
-                    </Svg>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => closeAttachmentPicker(() => void pickFiles())}
-                    accessibilityRole="button"
-                    accessibilityLabel="Attach a file"
-                    style={({ pressed }) => [styles.attachmentOption, pressed && styles.attachmentOptionPressed]}
-                  >
-                    <View style={styles.attachmentOptionIcon}>
-                      <Svg width={23} height={23} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
-                        <Path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
-                        <Path d="M14 2v6h6M8 13h8M8 17h8" />
-                      </Svg>
-                    </View>
-                    <View style={styles.attachmentOptionCopy}>
-                      <Text style={styles.attachmentOptionTitle}>Browse files</Text>
-                      <Text style={styles.attachmentOptionHint}>Attach text, code, or images</Text>
                     </View>
                     <Svg width={17} height={17} viewBox="0 0 24 24" fill="none" stroke={colors.mutedForeground} strokeWidth={1.8}>
                       <Path d="m9 18 6-6-6-6" />
