@@ -849,15 +849,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
             keyboardShouldPersistTaps="handled"
           >
             <View style={{ alignItems: "center", paddingTop: empty ? 56 : 16 }}>
-              <Core mode={mode} small={!empty} />
-              {empty && (
-                <View style={{ marginTop: 32, alignItems: "center" }}>
-                  <Text style={styles.title}>J.A.R.V.I.S</Text>
-                  <Text style={[styles.mono, { marginTop: 8, letterSpacing: 3, textAlign: "center" }]}>
-                    JUST A RATHER VERY INTELLIGENT SYSTEM
-                  </Text>
-                </View>
-              )}
+              <Core mode={mode} small={!empty} onTap={toggleListen} />
             </View>
             {messages.map((m, i) =>
               m.role === "user" ? (
