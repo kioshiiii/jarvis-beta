@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ActivityIndicator, Alert, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StatusBar, Switch,
+  ActivityIndicator, Alert, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StatusBar, Switch,
   StyleSheet, Text, TextInput, View,
 } from "react-native";
 import type { ScrollViewInstance } from "react-native";
@@ -11,12 +11,9 @@ import * as SplashScreen from "expo-splash-screen";
 import { ChakraPetch_600SemiBold } from "@expo-google-fonts/chakra-petch";
 import { IBMPlexSans_400Regular } from "@expo-google-fonts/ibm-plex-sans";
 import { IBMPlexMono_400Regular } from "@expo-google-fonts/ibm-plex-mono";
-import Svg, { Circle, G, Path, Rect } from "react-native-svg";
-import * as DocumentPicker from "expo-document-picker";
-import * as ImagePicker from "expo-image-picker";
+import Svg, { G, Path, Rect } from "react-native-svg";
 import * as Clipboard from "expo-clipboard";
 import { createAudioPlayer } from "expo-audio";
-import * as FileSystem from "expo-file-system/legacy";
 import { fetch } from "expo/fetch";
 
 import { Background } from "./src/Background";
@@ -28,11 +25,8 @@ type Msg = {
   role: "user" | "assistant";
   content: string;
   timestamp: number;
-  attachments?: Attachment[];
   feedback?: "like" | "dislike";
 };
-type Attachment = { id: string; uri: string; name: string; kind: "image" | "file"; mimeType?: string };
-type AttachmentAction = "camera" | "photos" | "files";
 type Chat = { id: string; title: string; createdAt: number; updatedAt: number; messages: Msg[] };
 type ChatState = { chats: Chat[]; activeChatId: string };
 
@@ -48,8 +42,8 @@ const createChat = (): Chat => {
   };
 };
 
-function getChatTitle(message: string, attachments: Attachment[]) {
-  const title = message.trim() || attachments[0]?.name || "New conversation";
+function getChatTitle(message: string) {
+  const title = message.trim() || "New conversation";
   return title.length > 32 ? `${title.slice(0, 29)}...` : title;
 }
 
@@ -91,12 +85,6 @@ const HOME_ACTIONS = [
     title: "Decode a topic",
     detail: "Clear answers, without the jargon.",
     prompt: "Teach me a topic clearly and simply. Ask what I would like to understand.",
-  },
-  {
-    type: "attachment",
-    code: "SCANNER",
-    title: "Inspect a file",
-    detail: "Pull useful insight from a document or image.",
   },
 ] as const;
 
@@ -140,31 +128,6 @@ function Pulse({ color }: { color: string }) {
   return <View style={[styles.dot, { backgroundColor: color }]} />;
 }
 
-function AttachmentIcon({ type }: { type: AttachmentAction }) {
-  if (type === "camera") {
-    return (
-      <Svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.7}>
-        <Path d="M4 8h3l1.5-2h7L17 8h3v11H4z" />
-        <Rect x="9" y="10" width="6" height="6" rx="3" />
-      </Svg>
-    );
-  }
-  if (type === "photos") {
-    return (
-      <Svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.7}>
-        <Rect x="3" y="4" width="18" height="16" rx="2" />
-        <Circle cx="8" cy="9" r="1.5" />
-        <Path d="m4 17 5-5 4 4 3-3 4 4" />
-      </Svg>
-    );
-  }
-  return (
-    <Svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={1.7}>
-      <Path d="M6 3h8l4 4v14H6zM14 3v5h5M9 13h6M9 17h6" />
-    </Svg>
-  );
-}
-
 function Jarvis() {
   const insets = useSafeAreaInsets();
   const [chatState, setChatState] = useState<ChatState>(() => {
@@ -175,8 +138,6 @@ function Jarvis() {
   const activeChat = chats.find((chat) => chat.id === activeChatId);
   const messages = activeChat?.messages ?? [];
   const [input, setInput] = useState("");
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
@@ -222,13 +183,13 @@ function Jarvis() {
     voiceRef.current?.remove();
   }, []);
 
-const send = useCallback(async (text: string, sentAttachments: Attachment[] = attachments) => {
+const send = useCallback(async (text: string) => {
   const q = text.trim();
-  if ((!q && sentAttachments.length === 0) || modeRef.current === "thinking") return;
-  const next: Msg[] = [...messages, { role: "user", content: q, timestamp: Date.now(), attachments: sentAttachments }];
+  if (!q || modeRef.current === "thinking") return;
+  const next: Msg[] = [...messages, { role: "user", content: q, timestamp: Date.now() }];
   const chatId = activeChatId;
   const title = messages.length === 0 && activeChat?.title === "New conversation"
-    ? getChatTitle(q, sentAttachments)
+    ? getChatTitle(q)
     : activeChat?.title;
 
   let assistantTimestamp = Date.now();
@@ -252,8 +213,6 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
 
   setAssistant("");
   setInput("");
-  setAttachments([]);
-  setAttachmentMenuOpen(false);
   voiceRef.current?.remove();
   voiceRef.current = null;
   setPlayingMessageKey(null);
@@ -270,39 +229,11 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
     }
   } else {
     try {
-      const attachmentPayload = await Promise.all(sentAttachments.map(async (attachment) => {
-        const info = await FileSystem.getInfoAsync(attachment.uri);
-        if (!info.exists || ("size" in info && typeof info.size === "number" && info.size > 12 * 1024 * 1024)) {
-          throw new Error(`${attachment.name} is too large. Maximum size is 12 MB.`);
-        }
-        const data = await FileSystem.readAsStringAsync(attachment.uri, {
-          encoding: FileSystem.EncodingType.Base64,
-        });
-        const mimeType = attachment.mimeType || (
-          /\.png$/i.test(attachment.name) ? "image/png"
-            : /\.gif$/i.test(attachment.name) ? "image/gif"
-              : /\.webp$/i.test(attachment.name) ? "image/webp"
-                : /\.pdf$/i.test(attachment.name) ? "application/pdf"
-                  : "application/octet-stream"
-        );
-        return { id: attachment.id, name: attachment.name, mimeType, data };
-      }));
       const res = await fetch(`${API}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          messages: next.slice(-20).map((m) => ({
-            role: m.role,
-            content:
-              m.content ||
-              (m.attachments?.length ? `[Attached: ${m.attachments.map((a) => a.name).join(", ")}]` : ""),
-            attachments: m.role === "user" && m.attachments?.length
-              ? m.attachments.map((a) => attachmentPayload.find((item) => item.id === a.id) || {
-                  name: a.name,
-                  mimeType: a.mimeType,
-                })
-              : undefined,
-          })),
+          messages: next.slice(-20).map(({ role, content }) => ({ role, content })),
         }),
       });
       if (!res.ok || !res.body) {
@@ -360,20 +291,18 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
     await sleep(Math.min(4000, reply.length * 25));
   }
   setMode("idle");
-}, [activeChat?.title, activeChatId, attachments, messages, voiceOut]);
+}, [activeChat?.title, activeChatId, messages, voiceOut]);
 
   function startNewChat() {
     if (mode === "thinking") return;
     cancelEditingChat();
-    if (messages.length === 0 && !input.trim() && attachments.length === 0) {
+    if (messages.length === 0 && !input.trim()) {
       setMenuOpen(false);
       return;
     }
     const chat = createChat();
     setChatState((current) => ({ chats: [chat, ...current.chats], activeChatId: chat.id }));
     setInput("");
-    setAttachments([]);
-    setAttachmentMenuOpen(false);
     if (mode === "listening") SpeechRecognition?.abort();
     setMode("idle");
     setMenuOpen(false);
@@ -384,8 +313,6 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
     cancelEditingChat();
     setChatState((current) => ({ ...current, activeChatId: chatId }));
     setInput("");
-    setAttachments([]);
-    setAttachmentMenuOpen(false);
     if (mode === "listening") SpeechRecognition?.abort();
     setMode("idle");
     setMenuOpen(false);
@@ -408,8 +335,6 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
             ),
           }));
           setInput("");
-          setAttachments([]);
-          setAttachmentMenuOpen(false);
           setMenuOpen(false);
         },
       },
@@ -429,8 +354,6 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
           const chat = createChat();
           setChatState({ chats: [chat], activeChatId: chat.id });
           setInput("");
-          setAttachments([]);
-          setAttachmentMenuOpen(false);
           setSettingsOpen(false);
         },
       },
@@ -482,86 +405,12 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
           });
           if (activeChatId === chatId) {
             setInput("");
-            setAttachments([]);
-            setAttachmentMenuOpen(false);
             SpeechRecognition?.abort();
             setMode("idle");
           }
         },
       },
     ]);
-  }
-
-  async function addAttachment(action: AttachmentAction) {
-    setAttachmentMenuOpen(false);
-    try {
-      if (action === "camera") {
-        const permission = await ImagePicker.requestCameraPermissionsAsync();
-        if (!permission.granted) {
-          Alert.alert("Camera access needed", "Allow camera access to take a photo for your message.");
-          return;
-        }
-        const result = await ImagePicker.launchCameraAsync({ mediaTypes: ["images"], quality: 0.8 });
-        if (!result.canceled) {
-          setAttachments((current) => [
-            ...current,
-            ...result.assets.map((asset) => ({
-              id: `${Date.now()}-${asset.uri}`,
-              uri: asset.uri,
-              name: asset.fileName ?? "Camera photo",
-              kind: "image" as const,
-              mimeType: asset.mimeType ?? "image/jpeg",
-            })),
-          ]);
-        }
-        return;
-      }
-
-      if (action === "photos") {
-        const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (!permission.granted) {
-          Alert.alert("Photo access needed", "Allow photo access to choose images for your message.");
-          return;
-        }
-        const result = await ImagePicker.launchImageLibraryAsync({
-          mediaTypes: ["images"],
-          allowsMultipleSelection: true,
-          quality: 0.8,
-        });
-        if (!result.canceled) {
-          setAttachments((current) => [
-            ...current,
-            ...result.assets.map((asset) => ({
-              id: `${Date.now()}-${asset.uri}`,
-              uri: asset.uri,
-              name: asset.fileName ?? "Photo",
-              kind: "image" as const,
-              mimeType: asset.mimeType ?? "image/jpeg",
-            })),
-          ]);
-        }
-        return;
-      }
-
-      const result = await DocumentPicker.getDocumentAsync({ multiple: true, copyToCacheDirectory: true });
-      if (!result.canceled) {
-        setAttachments((current) => [
-          ...current,
-          ...result.assets.map((asset) => ({
-            id: `${Date.now()}-${asset.uri}`,
-            uri: asset.uri,
-            name: asset.name,
-            kind: "file" as const,
-            mimeType: asset.mimeType ?? undefined,
-          })),
-        ]);
-      }
-    } catch (error) {
-      Alert.alert(
-        "Could not add attachment",
-        error instanceof Error ? error.message : "Please try again."
-      );
-    }
   }
 
   async function toggleListen() {
@@ -816,7 +665,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                             {chat.title}
                           </Text>
                           <Text numberOfLines={1} style={styles.chatItemPreview}>
-                            {chat.messages.length ? chat.messages[0].content || chat.messages[0].attachments?.[0]?.name : "No messages yet"}
+                            {chat.messages.length ? chat.messages[0].content : "No messages yet"}
                           </Text>
                           <Text numberOfLines={1} style={styles.chatItemTimestamp}>
                             {formatTimestamp(chat.updatedAt || chat.createdAt)}
@@ -976,8 +825,8 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                   </Text>
                   <Text style={[styles.settingsDescription, { marginTop: 12 }]}>
                     {API
-                      ? "Responses are provided by the configured server. Chats and attachments are kept on this device for the current session."
-                      : "Responses are simulated. Chats and attachments are kept on this device for the current session."}
+                      ? "Responses are provided by the configured server. Chats are kept on this device for the current session."
+                      : "Responses are simulated. Chats are kept on this device for the current session."}
                   </Text>
                 </View>
               </ScrollView>
@@ -1037,13 +886,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                   {HOME_ACTIONS.map((action) => (
                     <Pressable
                       key={action.code}
-                      onPress={() => {
-                        if (action.type === "attachment") {
-                          setAttachmentMenuOpen(true);
-                        } else {
-                          void send(action.prompt);
-                        }
-                      }}
+                      onPress={() => void send(action.prompt)}
                       disabled={mode === "thinking"}
                       accessibilityRole="button"
                       accessibilityLabel={`${action.title}. ${action.detail}`}
@@ -1072,18 +915,6 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                 <View key={i} style={{ alignItems: "flex-end", marginBottom: 20 }}>
                   <View style={styles.userBubble}>
                     {m.content ? <Text style={styles.userBubbleText}>{m.content}</Text> : null}
-                    {m.attachments?.map((attachment) => (
-                      <View key={attachment.id} style={styles.sentAttachment}>
-                        {attachment.kind === "image" ? (
-                          <Image source={{ uri: attachment.uri }} style={styles.sentAttachmentImage} />
-                        ) : (
-                          <View style={styles.sentFileBadge}>
-                            <Text style={[styles.mono, { color: colors.primary, fontSize: 8 }]}>FILE</Text>
-                          </View>
-                        )}
-                        <Text numberOfLines={1} style={styles.sentAttachmentName}>{attachment.name}</Text>
-                      </View>
-                    ))}
                   </View>
                   <Text style={styles.userMessageTimestamp}>{formatTimestamp(m.timestamp)}</Text>
                 </View>
@@ -1178,71 +1009,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
 
           {/* Input */}
           <View style={styles.inputWrap}>
-            {attachmentMenuOpen && (
-              <View style={[styles.card, styles.attachmentMenu]}>
-                {([
-                  ["camera", "Camera", "Take a new photo"],
-                  ["photos", "Photo library", "Choose photos"],
-                  ["files", "Files", "Browse documents"],
-                ] as const).map(([action, title, detail]) => (
-                  <Pressable
-                    key={action}
-                    onPress={() => addAttachment(action)}
-                    accessibilityRole="button"
-                    accessibilityLabel={title}
-                    style={styles.attachmentAction}
-                  >
-                    <View style={styles.attachmentIcon}>
-                      <AttachmentIcon type={action} />
-                    </View>
-                    <View>
-                      <Text style={styles.attachmentTitle}>{title}</Text>
-                      <Text style={styles.attachmentDetail}>{detail}</Text>
-                    </View>
-                  </Pressable>
-                ))}
-              </View>
-            )}
-            {attachments.length > 0 && (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.attachmentList}
-              >
-                {attachments.map((attachment) => (
-                  <View key={attachment.id} style={styles.attachmentChip}>
-                    {attachment.kind === "image" ? (
-                      <Image source={{ uri: attachment.uri }} style={styles.attachmentThumbnail} />
-                    ) : (
-                      <View style={styles.fileBadge}>
-                        <Text style={[styles.mono, { color: colors.primary, fontSize: 8 }]}>FILE</Text>
-                      </View>
-                    )}
-                    <Text numberOfLines={1} style={styles.attachmentName}>{attachment.name}</Text>
-                    <Pressable
-                      onPress={() => setAttachments((current) => current.filter((item) => item.id !== attachment.id))}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Remove ${attachment.name}`}
-                      hitSlop={8}
-                      style={styles.removeAttachment}
-                    >
-                      <Text style={styles.removeAttachmentText}>×</Text>
-                    </Pressable>
-                  </View>
-                ))}
-              </ScrollView>
-            )}
             <View style={[styles.card, styles.inputBar]}>
-              <Pressable
-                onPress={() => setAttachmentMenuOpen((open) => !open)}
-                accessibilityRole="button"
-                accessibilityLabel={attachmentMenuOpen ? "Close attachments" : "Add attachment"}
-                style={[styles.circleBtn, styles.addButton, attachmentMenuOpen && styles.addButtonActive]}
-              >
-                <Svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke={colors.primary} strokeWidth={2}>
-                  <Path d={attachmentMenuOpen ? "M6 6l12 12M18 6L6 18" : "M12 5v14M5 12h14"} />
-                </Svg>
-              </Pressable>
               <TextInput
                 ref={inputRef}
                 value={input}
@@ -1256,7 +1023,7 @@ const send = useCallback(async (text: string, sentAttachments: Attachment[] = at
                 accessibilityLabel="Message Jarvis"
                 style={styles.input}
               />
-              {((input.trim() || attachments.length > 0) && mode !== "listening") ? (
+              {(input.trim() && mode !== "listening") ? (
                 <Pressable
                   onPress={() => send(input)}
                   disabled={mode === "thinking"}
@@ -1475,10 +1242,6 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 8, borderTopRightRadius: 8, borderBottomLeftRadius: 8, borderBottomRightRadius: 0, overflow: "hidden",
   },
   userBubbleText: { fontFamily: fonts.sans, fontSize: 14, color: colors.foreground },
-  sentAttachment: { flexDirection: "row", alignItems: "center", gap: 8, maxWidth: 240 },
-  sentAttachmentImage: { width: 52, height: 52, borderRadius: 5, backgroundColor: colors.card },
-  sentFileBadge: { width: 36, height: 36, borderRadius: 5, backgroundColor: colors.card, alignItems: "center", justifyContent: "center" },
-  sentAttachmentName: { flexShrink: 1, fontFamily: fonts.sans, fontSize: 11, color: colors.foreground },
   assistant: { borderLeftWidth: 1, borderLeftColor: "rgba(77,216,236,0.5)", paddingLeft: 14, marginBottom: 20 },
   assistantText: { fontFamily: fonts.sans, fontSize: 14.5, lineHeight: 22, color: "rgba(230,238,242,0.9)", marginTop: 4 },
   assistantFooter: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 6, minHeight: 28 },
@@ -1500,24 +1263,4 @@ const styles = StyleSheet.create({
     textAlignVertical: "center",
   },
   circleBtn: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
-  addButton: { borderWidth: 1, borderColor: colors.border, backgroundColor: "transparent" },
-  addButtonActive: { backgroundColor: "rgba(77,216,236,0.12)", borderColor: "rgba(77,216,236,0.6)" },
-  attachmentMenu: { borderRadius: 12, padding: 6, marginBottom: 10 },
-  attachmentAction: { flexDirection: "row", alignItems: "center", paddingVertical: 10, paddingHorizontal: 8, gap: 12 },
-  attachmentIcon: {
-    width: 36, height: 36, borderRadius: 18, borderWidth: 1, borderColor: colors.border,
-    alignItems: "center", justifyContent: "center",
-  },
-  attachmentTitle: { fontFamily: fonts.sans, fontSize: 14, color: colors.foreground },
-  attachmentDetail: { fontFamily: fonts.sans, fontSize: 11, color: colors.mutedForeground, marginTop: 2 },
-  attachmentList: { gap: 8, paddingBottom: 10 },
-  attachmentChip: {
-    flexDirection: "row", alignItems: "center", maxWidth: 220, gap: 7, padding: 6,
-    borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.card,
-  },
-  attachmentThumbnail: { width: 32, height: 32, borderRadius: 5, backgroundColor: colors.secondary },
-  fileBadge: { width: 32, height: 32, borderRadius: 5, backgroundColor: colors.secondary, alignItems: "center", justifyContent: "center" },
-  attachmentName: { flexShrink: 1, maxWidth: 135, fontFamily: fonts.sans, fontSize: 11, color: colors.foreground },
-  removeAttachment: { width: 22, height: 22, alignItems: "center", justifyContent: "center" },
-  removeAttachmentText: { fontFamily: fonts.sans, fontSize: 20, lineHeight: 22, color: colors.mutedForeground },
 });
